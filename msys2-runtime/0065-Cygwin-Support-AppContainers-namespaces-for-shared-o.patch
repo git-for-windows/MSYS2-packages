@@ -1,0 +1,359 @@
+From 8b091ace981698089dbb6e504cdb7449a6059e6d Mon Sep 17 00:00:00 2001
+From: Safet Hrbinic <safmswork@hotmail.com>
+Date: Fri, 13 Nov 2026 01:24:26 -0800
+Subject: [PATCH 65/N] Cygwin: Support AppContainers' namespaces for shared
+ objects
+
+Microsoft's MXC sandbox (https://github.com/microsoft/mxc) can run
+programs inside an AppContainer, the same kind of sandbox that UWP
+apps run in. Currently Cygwin programs cannot run in an AppContainer.
+Under MXC, Git Bash, whose MSYS2 runtime is derived from Cygwin,
+aborts during startup with
+
+  NtCreateDirectoryObject(\BaseNamedObjects\msys-2.0S5-<hash>): 0xC0000022
+
+where 0xC0000022 means STATUS_ACCESS_DENIED. Cygwin runs the same code,
+only with a "cygwin1S5-" prefix in the directory name.
+
+The reason is that Cygwin creates its shared object directory, and its
+per-session sibling below \Sessions\BNOLINKS\, using absolute NT paths.
+AppContainer processes are not allowed to access these global
+namespaces. To compensate for this limitation, Windows gives each
+AppContainer its own private object namespace for named objects. This
+is where AppContainer processes can create their named objects.
+
+So the fix is, when running in an AppContainer, let's create
+both directories below the container's private directory,
+`\Sessions\<session>\AppContainerNamedObjects\<SID>\`.
+Processes outside an AppContainer are not affected.
+
+Whether a process runs in an AppContainer is determined once, by
+querying the token's AppContainer SID. Since every process does this at
+startup, a failure of that query is merely logged and the process is
+treated as not running in an AppContainer, rather than aborting every
+Cygwin process. The container's private directory is obtained from
+`RtlGetAppContainerNamedObjectPath()`, with the process token passed
+explicitly. Its path can exceed MAX_PATH for nested (child)
+AppContainers, so the path buffer is sized from that directory's
+length rather than limited to MAX_PATH.
+
+Creating the directories is not enough, though: the container must also
+be allowed to open the objects in them, and an AppContainer process gets
+access only when an ACL names its AppContainer SID explicitly, see
+https://learn.microsoft.com/en-us/windows/win32/secauthz/implementing-an-appcontainer
+Cygwin protects its shared objects either with an ACL granting access
+to Everyone (`everyone_sd()`) or with its usual DACL granting access to
+the user, Administrators and SYSTEM (`sec_acl()`). Neither lets the
+container in. So in an AppContainer, `sec_acl()` now also grants the
+container full access, and `everyone_sd()` returns no security
+descriptor so that either the parent's DACL applies to the object via
+inheritance (which contains the AppContainer SID) or the token's default
+security applies instead. The `sec_acl()` change is needed for the
+latter, too: at startup Cygwin replaces the token's default DACL with
+one built by `sec_acl()`, so without it the default security would not
+let the container in either.
+
+The same holds for a NULL DACL, as used by `sec_all`: although it
+normally grants everyone access, it does not let an AppContainer in.
+Windows replaces a NULL DACL with the token's default DACL only for
+objects created directly in the container's private directory, not
+for objects in subdirectories such as Cygwin's. There, even the
+process that created such an object cannot open it again, so for
+example a forked child fails to open the `shared.5` section with
+ERROR_ACCESS_DENIED. Therefore, in an AppContainer, Cygwin's
+`CreateEvent()`, `CreateMutex()`, `CreateSemaphore()` and
+`CreateFileMapping()` wrappers now fall back to the default security
+for named objects whose security descriptor has no DACL or a NULL
+DACL.
+
+A consequence of this design is that processes inside the container no
+longer share Cygwin's state, such as the process list or advisory file
+locks, with processes outside it. This is expected for a sandbox.
+
+Addresses: https://github.com/microsoft/mxc/issues/1061
+Signed-off-by: Safet Hrbinic <safmswork@hotmail.com>
+Assisted-by: Claude Opus 5.5
+Signed-off-by: Johannes Schindelin <johannes.schindelin@gmx.de>
+---
+ winsup/cygwin/flock.cc                  |  5 +--
+ winsup/cygwin/kernel32.cc               | 39 ++++++++++++++++------
+ winsup/cygwin/local_includes/ntdll.h    |  2 ++
+ winsup/cygwin/local_includes/security.h |  2 ++
+ winsup/cygwin/mm/shared.cc              | 39 ++++++++++++++++++++++
+ winsup/cygwin/sec/helper.cc             | 44 ++++++++++++++++++++++++-
+ winsup/cygwin/syscalls.cc               |  2 +-
+ 7 files changed, 119 insertions(+), 14 deletions(-)
+
+diff --git a/winsup/cygwin/flock.cc b/winsup/cygwin/flock.cc
+index 5a40e39..a42be1e 100644
+--- a/winsup/cygwin/flock.cc
++++ b/winsup/cygwin/flock.cc
+@@ -668,8 +668,9 @@ create_lock_in_parent (PVOID param)
+   lf_obj = (HANDLE) param;
+   /* Fetch object path from handle.  Typically the length of the path
+      is 146 characters, starting with
+-     "\BaseNamedObject\cygwin-1S5-<16-hex-digits>\..." */
+-  size = sizeof (OBJECT_NAME_INFORMATION) + 256 * sizeof (WCHAR);
++     "\BaseNamedObject\cygwin-1S5-<16-hex-digits>\...".  Paths below an
++     AppContainer's (or child AppContainer's) object directory are longer. */
++  size = sizeof (OBJECT_NAME_INFORMATION) + 512 * sizeof (WCHAR);
+   ntfn = (OBJECT_NAME_INFORMATION *) alloca (size);
+   memset (ntfn, 0, size);
+   status = NtQueryObject (lf_obj, ObjectNameInformation, ntfn, size, &size);
+diff --git a/winsup/cygwin/kernel32.cc b/winsup/cygwin/kernel32.cc
+index f07f80d..64389a0 100644
+--- a/winsup/cygwin/kernel32.cc
++++ b/winsup/cygwin/kernel32.cc
+@@ -19,6 +19,31 @@ details. */
+ #include "winf.h"
+ #include "sys/cygwin.h"
+ 
++/* In an AppContainer, use the token's default security instead of a missing
++   or NULL DACL, so the AppContainer can access its named objects without
++   exposing them to other users. */
++static PSECURITY_DESCRIPTOR
++named_object_sd (PCWSTR name, LPSECURITY_ATTRIBUTES sa)
++{
++  PSECURITY_DESCRIPTOR sd = sa ? sa->lpSecurityDescriptor : NULL;
++  BOOLEAN present, defaulted;
++  PACL dacl;
++
++  /* Unnamed objects, no caller SD, or not in an AppContainer: keep as is. */
++  if (!name || !sd || !appcontainer_sid ())
++    return sd;
++  /* Invalid SD: fall back to the default security. */
++  if (!NT_SUCCESS (RtlGetDaclSecurityDescriptor (sd, &present, &dacl,
++						  &defaulted)))
++    return NULL;
++  /* No DACL, or a NULL DACL: use the default security, which includes
++     the AppContainer SID. */
++  if (!present || !dacl)
++    return NULL;
++  /* A real DACL from the caller: keep it. */
++  return sd;
++}
++
+ /* Implement CreateEvent/OpenEvent so that named objects are always created in
+    Cygwin shared object namespace. */
+ 
+@@ -41,8 +66,7 @@ CreateEventW (LPSECURITY_ATTRIBUTES lpEventAttributes, BOOL bManualReset,
+     }
+   InitializeObjectAttributes (&attr, lpName ? &uname : NULL, flags,
+ 			      lpName ? get_shared_parent_dir () : NULL,
+-			      lpEventAttributes
+-			      ? lpEventAttributes->lpSecurityDescriptor : NULL);
++			      named_object_sd (lpName, lpEventAttributes));
+   status = NtCreateEvent (&evt, EVENT_ALL_ACCESS, &attr,
+ 			  bManualReset ? NotificationEvent
+ 				       : SynchronizationEvent,
+@@ -135,8 +159,7 @@ CreateMutexW (LPSECURITY_ATTRIBUTES lpMutexAttributes, BOOL bInitialOwner,
+     }
+   InitializeObjectAttributes (&attr, lpName ? &uname : NULL, flags,
+ 			      lpName ? get_shared_parent_dir () : NULL,
+-			      lpMutexAttributes
+-			      ? lpMutexAttributes->lpSecurityDescriptor : NULL);
++			      named_object_sd (lpName, lpMutexAttributes));
+   status = NtCreateMutant (&mtx, MUTEX_ALL_ACCESS, &attr, bInitialOwner);
+   if (!NT_SUCCESS (status))
+     {
+@@ -225,9 +248,7 @@ CreateSemaphoreW (LPSECURITY_ATTRIBUTES lpSemaphoreAttributes,
+     }
+   InitializeObjectAttributes (&attr, lpName ? &uname : NULL, flags,
+ 			      lpName ? get_shared_parent_dir () : NULL,
+-			      lpSemaphoreAttributes
+-			      ? lpSemaphoreAttributes->lpSecurityDescriptor
+-			      : NULL);
++			      named_object_sd (lpName, lpSemaphoreAttributes));
+   status = NtCreateSemaphore (&sem, SEMAPHORE_ALL_ACCESS, &attr,
+ 			      lInitialCount, lMaximumCount);
+   if (!NT_SUCCESS (status))
+@@ -336,9 +357,7 @@ CreateFileMappingW (HANDLE hFile, LPSECURITY_ATTRIBUTES lpAttributes,
+     }
+   InitializeObjectAttributes (&attr, lpName ? &uname : NULL, flags,
+ 			      lpName ? get_shared_parent_dir () : NULL,
+-			      lpAttributes
+-			      ? lpAttributes->lpSecurityDescriptor
+-			      : NULL);
++			      named_object_sd (lpName, lpAttributes));
+   if (!(attribs & (SEC_RESERVE | SEC_COMMIT)))
+     attribs |= SEC_COMMIT;
+   if (hFile == INVALID_HANDLE_VALUE)
+diff --git a/winsup/cygwin/local_includes/ntdll.h b/winsup/cygwin/local_includes/ntdll.h
+index 29e33b1..0d29466 100644
+--- a/winsup/cygwin/local_includes/ntdll.h
++++ b/winsup/cygwin/local_includes/ntdll.h
+@@ -1617,6 +1617,8 @@ extern "C"
+   VOID RtlFreeUnicodeString (PUNICODE_STRING);
+   BOOLEAN RtlFirstFreeAce (PACL, PVOID *);
+   NTSTATUS RtlGetAce (PACL, ULONG, PVOID);
++  NTSTATUS RtlGetAppContainerNamedObjectPath (HANDLE, PSID, BOOLEAN,
++					      PUNICODE_STRING);
+   NTSTATUS RtlGetControlSecurityDescriptor (PSECURITY_DESCRIPTOR,
+ 					    PSECURITY_DESCRIPTOR_CONTROL,
+ 					    PULONG);
+diff --git a/winsup/cygwin/local_includes/security.h b/winsup/cygwin/local_includes/security.h
+index b31edfe..fd02ac1 100644
+--- a/winsup/cygwin/local_includes/security.h
++++ b/winsup/cygwin/local_includes/security.h
+@@ -522,6 +522,8 @@ extern PSECURITY_DESCRIPTOR _recycler_sd (void *buf, bool users, bool dir);
+ extern PSECURITY_DESCRIPTOR _everyone_sd (void *buf, ACCESS_MASK access);
+ #define everyone_sd(access)	(_everyone_sd (alloca (SD_MIN_SIZE), (access)))
+ 
++extern PSID appcontainer_sid ();
++
+ #define sec_none_cloexec(f) (((f) & O_CLOEXEC ? &sec_none_nih : &sec_none))
+ 
+ extern bool sec_acl (PACL acl, bool original, bool admins, PSID sid1 = NO_SID,
+diff --git a/winsup/cygwin/mm/shared.cc b/winsup/cygwin/mm/shared.cc
+index 7977df3..c282a71 100644
+--- a/winsup/cygwin/mm/shared.cc
++++ b/winsup/cygwin/mm/shared.cc
+@@ -34,6 +34,39 @@ HANDLE NO_COPY cygwin_user_h;
+ 
+ static HANDLE NO_COPY shared_parent_dir;
+ 
++/* AppContainer processes can't create objects in the global or session
++   namespaces, so create the parent directories below the AppContainer's
++   private named object directory instead.  Let Windows compute its path,
++   so child AppContainers end up below their parent's directory. */
++static HANDLE
++get_appcontainer_dir (PCWSTR prefix)
++{
++  UNICODE_STRING acdir;
++  NTSTATUS status = RtlGetAppContainerNamedObjectPath (hProcToken, NULL,
++						       FALSE, &acdir);
++  if (!NT_SUCCESS (status))
++    api_fatal ("RtlGetAppContainerNamedObjectPath: %y", status);
++
++  /* The container's directory can be long for child AppContainers, so don't
++     limit the whole path to MAX_PATH, only the suffix as elsewhere. */
++  PWCHAR path = (PWCHAR) alloca (acdir.Length + MAX_PATH * sizeof (WCHAR));
++  __small_swprintf (path, L"%S\\%W%s%s-%S", &acdir, prefix,
++		    cygwin_version.shared_id,
++		    _cygwin_testing ? cygwin_version.dll_build_date : "",
++		    &cygheap->installation_key);
++  RtlFreeUnicodeString (&acdir);
++
++  HANDLE dir;
++  UNICODE_STRING uname;
++  OBJECT_ATTRIBUTES attr;
++  RtlInitUnicodeString (&uname, path);
++  InitializeObjectAttributes (&attr, &uname, OBJ_OPENIF, NULL, NULL);
++  status = NtCreateDirectoryObject (&dir, CYG_SHARED_DIR_ACCESS, &attr);
++  if (!NT_SUCCESS (status))
++    api_fatal ("NtCreateDirectoryObject(%S): %y", &uname, status);
++  return dir;
++}
++
+ HANDLE
+ get_shared_parent_dir ()
+ {
+@@ -43,6 +76,9 @@ get_shared_parent_dir ()
+ 
+   if (!shared_parent_dir)
+     {
++      if (appcontainer_sid ())
++	return shared_parent_dir = get_appcontainer_dir (L"");
++
+       WCHAR bnoname[MAX_PATH];
+       __small_swprintf (bnoname, L"\\BaseNamedObjects\\%s%s-%S",
+ 			cygwin_version.shared_id,
+@@ -70,6 +106,9 @@ get_session_parent_dir ()
+ 
+   if (!session_parent_dir)
+     {
++      if (appcontainer_sid ())
++	return session_parent_dir = get_appcontainer_dir (L"Session-");
++
+       PROCESS_SESSION_INFORMATION psi;
+       status = NtQueryInformationProcess (NtCurrentProcess (),
+ 					  ProcessSessionInformation,
+diff --git a/winsup/cygwin/sec/helper.cc b/winsup/cygwin/sec/helper.cc
+index 89090fc..b38641b 100644
+--- a/winsup/cygwin/sec/helper.cc
++++ b/winsup/cygwin/sec/helper.cc
+@@ -94,6 +94,36 @@ MKSID (mandatory_system_integrity_sid, "S-1-16-16384",
+ MKSID (well_known_samba_unix_user_fake_sid, "S-1-22-1-0",
+        SECURITY_SAMBA_UNIX_AUTHORITY, 2, 1, 0);
+ 
++/* Returns the AppContainer SID of the process token, or NULL if the process
++   isn't running in an AppContainer. */
++PSID
++appcontainer_sid ()
++{
++  static bool NO_COPY checked;
++  static PSID NO_COPY sid;
++  struct appcontainer_info
++  {
++    TOKEN_APPCONTAINER_INFORMATION info;
++    BYTE sid[SECURITY_MAX_SID_SIZE];
++  };
++  static appcontainer_info NO_COPY buf;
++
++  if (!checked)
++    {
++      ULONG size;
++      NTSTATUS status = NtQueryInformationToken (hProcToken,
++						 TokenAppContainerSid,
++						 &buf, sizeof buf, &size);
++      if (!NT_SUCCESS (status))
++	debug_printf ("NtQueryInformationToken(TokenAppContainerSid): %y",
++		      status);
++      else
++	sid = buf.info.TokenAppContainer;
++      checked = true;
++    }
++  return sid;
++}
++
+ void
+ cygpsid::debug_print (const char *prefix) const
+ {
+@@ -547,7 +577,7 @@ bool
+ sec_acl (PACL acl, bool original, bool admins, PSID sid1, PSID sid2, DWORD access2)
+ {
+   NTSTATUS status;
+-  size_t acl_len = MAX_DACL_LEN (5);
++  size_t acl_len = MAX_DACL_LEN (6);
+   LPVOID pAce;
+   cygpsid psid;
+ 
+@@ -591,6 +621,14 @@ sec_acl (PACL acl, bool original, bool admins, PSID sid1, PSID sid2, DWORD acces
+ 				   well_known_system_sid);
+   if (!NT_SUCCESS (status))
+     debug_printf ("RtlAddAccessAllowedAce(system) %y", status);
++  PSID app_sid = appcontainer_sid ();
++  if (app_sid)
++    {
++      status = RtlAddAccessAllowedAce (acl, ACL_REVISION, GENERIC_ALL,
++				       app_sid);
++      if (!NT_SUCCESS (status))
++	debug_printf ("RtlAddAccessAllowedAce(AppContainer) %y", status);
++    }
+   status = RtlFirstFreeAce (acl, &pAce);
+   if (NT_SUCCESS (status) && pAce)
+     acl->AclSize = (char *) pAce - (char *) acl;
+@@ -689,6 +727,10 @@ _everyone_sd (void *buf, ACCESS_MASK access)
+   NTSTATUS status;
+   PISECURITY_DESCRIPTOR psd = (PISECURITY_DESCRIPTOR) buf;
+ 
++  /* In an AppContainer, use the token's default security, which grants the
++     user, the logon session, SYSTEM, and the AppContainer, not everyone. */
++  if (appcontainer_sid ())
++    return NULL;
+   if (psd)
+     {
+       RtlCreateSecurityDescriptor (psd, SECURITY_DESCRIPTOR_REVISION);
+diff --git a/winsup/cygwin/syscalls.cc b/winsup/cygwin/syscalls.cc
+index b2dd783..e2f236e 100644
+--- a/winsup/cygwin/syscalls.cc
++++ b/winsup/cygwin/syscalls.cc
+@@ -3661,7 +3661,7 @@ seteuid (uid_t uid)
+ 	debug_printf ("NtSetInformationToken (user.token, TokenPrimaryGroup),"
+ 		      "%y", status);
+       /* Try setting default DACL */
+-      PACL dacl_buf = (PACL) alloca (MAX_DACL_LEN (5));
++      PACL dacl_buf = (PACL) alloca (MAX_DACL_LEN (6));
+       if (sec_acl (dacl_buf, true, true, usersid))
+ 	{
+ 	  TOKEN_DEFAULT_DACL tdacl = { dacl_buf };

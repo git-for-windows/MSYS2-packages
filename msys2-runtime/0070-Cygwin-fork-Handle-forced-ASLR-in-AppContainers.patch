@@ -1,0 +1,325 @@
+From c136acdb943e91346146186596d80c4a08a9ad57 Mon Sep 17 00:00:00 2001
+From: Safet Hrbinic <safmswork@hotmail.com>
+Date: Tue, 17 Nov 2026 15:11:49 -0800
+Subject: [PATCH 70/N] Cygwin: fork: Handle forced ASLR in AppContainers
+
+Fork and exec currently fail inside an AppContainer sandbox (for
+example the MXC sandbox).  A forked child dies with "child_copy: ...
+Win32 error 299", an exec'ed child dies with "cygheap read copy
+failed", and children can also fail to start with
+STATUS_DLL_INIT_FAILED (0xC0000142).  This commit makes fork and exec
+work there, without changing behavior for processes outside an
+AppContainer.
+
+Cygwin's fork depends on the child having the same address space
+layout as the parent: the parent copies its data, bss, heap and stacks
+into the child at the same addresses, and the child finds its cygheap
+at the fixed CYGHEAP_STORAGE_LOW..CYGHEAP_STORAGE_HIGH range.  Normally
+that holds, because MSYS executables are linked without --dynamicbase
+and so are loaded at their preferred base addresses, and msys-2.0.dll,
+which is linked with --dynamicbase since 943433b00c (Cygwin: Enable
+dynamicbase on the Cygwin DLL by default, 2022-10-28), is loaded at
+the same per-boot address in every process.  AppContainer sandboxes
+enforce mandatory ASLR, which relocates the executables anyway, to a
+new random address in each process.  As a result, the fork child's
+executable can land at a different address than the parent's, so
+pointers copied from the parent are wrong.  The loader's own early
+allocations can also land in the cygheap range before the child gets
+to reserve it, in both forked and exec'ed children.
+
+The executables cannot be fixed by relinking, since they are built by
+many projects, so the runtime has to cope with whatever address they
+land at.  Two things change:
+
+First, in fork, create the child suspended when running in an
+AppContainer and call the new map_fork_executable() before resuming
+it.  That function reserves the cygheap range in the child before the
+loader runs.  Then it reads the child's image base from its PEB.  If the
+executable landed at a different address than in the parent, it maps a
+second image view of the same file at the parent's address, points the
+PEB image base at that view, and adjusts the entry point that the
+initial thread will start at.  That adjustment is done only on x86_64,
+where the start address is known to be in the RCX register; the AArch64
+counterpart (X0) is untested and therefore left commented out, so that
+AArch64 builds still compile.  The original view stays mapped, because
+the kernel still refers to it when creating threads.  If the parent's
+address or the cygheap range is already taken in the child
+(ERROR_INVALID_ADDRESS), the child is terminated and created again, up
+to five times, since a new process gets a new random layout.  Should
+that still fail, fork reports EAGAIN, like spawn does in the same
+situation, instead of EINVAL (to which ERROR_INVALID_ADDRESS maps),
+because bash retries fork only on EAGAIN.  Fork also fails, rather than
+dereferencing a NULL pointer, if the module of the main executable
+cannot be found.  Resuming the thread is now done whenever the child was
+created suspended, instead of only for the socket fixup case.
+
+Second, in spawn, start Cygwin children suspended when running in an
+AppContainer and reserve the cygheap range in them before they run,
+with the same terminate-and-retry approach.  When retrying, the parent's
+own end of the pipe it shares with the child is kept non-inheritable,
+so that the retried child does not inherit it.  If the range still
+cannot be reserved, terminate the child, wait until it has exited, and
+fail the spawn with an errno, restoring the parent's state as on a
+CreateProcess failure, rather than start a child that may crash during
+initialization.  A child that cannot be terminated is left suspended and
+never resumed.  Exec'ed children don't need the image remapping, because
+nothing is copied into them at image addresses.
+
+All new code is guarded by appcontainer_sid() != NULL, which is cached
+per process.  Outside an AppContainer, forced ASLR is not applied to
+these images and the existing suspend conditions are kept unchanged,
+so the extra suspend, remapping and retry work happens only where it
+is needed.
+
+Signed-off-by: Safet Hrbinic <safmswork@hotmail.com>
+Assisted-by: Claude Opus 5.5
+Signed-off-by: Johannes Schindelin <johannes.schindelin@gmx.de>
+---
+ winsup/cygwin/fork.cc  | 112 ++++++++++++++++++++++++++++++++++++++---
+ winsup/cygwin/spawn.cc |  50 ++++++++++++++++--
+ 2 files changed, 152 insertions(+), 10 deletions(-)
+
+diff --git a/winsup/cygwin/fork.cc b/winsup/cygwin/fork.cc
+index 3a9d2b6..be3748d 100644
+--- a/winsup/cygwin/fork.cc
++++ b/winsup/cygwin/fork.cc
+@@ -24,6 +24,7 @@ details. */
+ #include "dll_init.h"
+ #include "cygmalloc.h"
+ #include "ntdll.h"
++#include "memory_layout.h"
+ 
+ #define NPIDS_HELD 4
+ 
+@@ -58,6 +59,84 @@ resume_child (HANDLE forker_finished)
+   return;
+ }
+ 
++static bool
++nt_fail (NTSTATUS status)
++{
++  SetLastError (RtlNtStatusToDosError (status));
++  return false;
++}
++
++/* With forced ASLR in an AppContainer, the suspended child's executable
++   may be loaded at a different address than the parent's, and loader
++   allocations may land in the cygheap range.  Reserve the cygheap, and if
++   necessary map another view of the executable at the parent's address and
++   point the PEB and the initial thread at it.  The original view must stay
++   mapped, since the kernel still uses it when creating threads. */
++static bool
++map_fork_executable (const PROCESS_INFORMATION &pi)
++{
++  if (!VirtualAllocEx (pi.hProcess, (PVOID) CYGHEAP_STORAGE_LOW,
++		       CYGHEAP_STORAGE_HIGH - CYGHEAP_STORAGE_LOW,
++		       MEM_RESERVE, PAGE_NOACCESS))
++    return false;
++
++  PROCESS_BASIC_INFORMATION pbi;
++  NTSTATUS status = NtQueryInformationProcess (pi.hProcess,
++					       ProcessBasicInformation,
++					       &pbi, sizeof pbi, NULL);
++  if (!NT_SUCCESS (status))
++    return nt_fail (status);
++  PVOID image, mapped = GetModuleHandleW (NULL);
++  PVOID *image_slot = &pbi.PebBaseAddress->Reserved3[1];
++  if (!ReadProcessMemory (pi.hProcess, image_slot, &image, sizeof image, NULL))
++    return false;
++  if (image == mapped)
++    return true;
++
++  /* The register holding the initial thread's start address. */
++#if defined (__x86_64__)
++#define START_ADDRESS_REG Rcx
++/* Untested: AArch64 presumably passes the start address in X0.
++#elif defined (__aarch64__)
++#define START_ADDRESS_REG X0 */
++#endif
++#ifndef START_ADDRESS_REG
++  /* Leave the executable where it is; the fork fails later, as before. */
++  return true;
++#else
++  CONTEXT ctx = {};
++  ctx.ContextFlags = CONTEXT_INTEGER;
++  DWORD entry = ((pefile *) mapped)->optional_hdr ()->AddressOfEntryPoint;
++  if (!GetThreadContext (pi.hThread, &ctx))
++    return false;
++  if (ctx.START_ADDRESS_REG != (DWORD64) image + entry
++      || !dlls.main_executable)
++    return nt_fail (STATUS_NOT_SUPPORTED);
++
++  HANDLE file = dll_list::ntopenfile (dlls.main_executable->forkedntname (),
++				      &status, 0, FILE_READ_DATA | FILE_EXECUTE);
++  if (file == INVALID_HANDLE_VALUE)
++    return nt_fail (status);
++  HANDLE section;
++  status = NtCreateSection (&section, SECTION_MAP_READ | SECTION_MAP_EXECUTE,
++			    NULL, NULL, PAGE_READONLY, SEC_IMAGE, file);
++  NtClose (file);
++  if (!NT_SUCCESS (status))
++    return nt_fail (status);
++  SIZE_T size = 0;
++  status = NtMapViewOfSection (section, pi.hProcess, &mapped, 0, 0, NULL,
++			       &size, ViewUnmap, 0, PAGE_READONLY);
++  NtClose (section);
++  if (!NT_SUCCESS (status))
++    return nt_fail (status);
++
++  ctx.START_ADDRESS_REG = (DWORD64) mapped + entry;
++  return WriteProcessMemory (pi.hProcess, image_slot, &mapped, sizeof mapped,
++			     NULL)
++	 && SetThreadContext (pi.hThread, &ctx);
++#endif
++}
++
+ /* Notify parent that it is time for the next step. */
+ static void
+ sync_with_parent (const char *s, bool hang_self)
+@@ -267,9 +346,11 @@ frok::parent (volatile char *stack_here)
+ 
+   /* Some file types (currently only sockets) need extra effort in the
+      parent after CreateProcess and before copying the datastructures
+-     to the child. So we have to start the child in suspend state,
+-     unfortunately, to avoid a race condition. */
+-  if (cygheap->fdtab.need_fixup_before ())
++     to the child.  In an AppContainer, the executable must also be aligned
++     before loader initialization.  So we have to start the child in suspend
++     state, unfortunately, to avoid a race condition. */
++  bool in_appcontainer = appcontainer_sid () != NULL;
++  if (in_appcontainer || cygheap->fdtab.need_fixup_before ())
+     c_flags |= CREATE_SUSPENDED;
+ 
+   /* Remember if we need to load dynamically linked dlls.
+@@ -348,6 +429,7 @@ frok::parent (volatile char *stack_here)
+ 		     PROCESS_QUERY_LIMITED_INFORMATION))
+     sa = &sec_none_nih;
+ 
++  int image_retries = 5;
+   while (1)
+     {
+       PCWCHAR forking_progname = NULL;
+@@ -389,12 +471,30 @@ frok::parent (volatile char *stack_here)
+ 	  goto cleanup;
+ 	}
+ 
+-      if (cygheap->fdtab.need_fixup_before ())
++      if (in_appcontainer && !map_fork_executable (pi))
+ 	{
+-	  cygheap->fdtab.fixup_before_fork (pi.dwProcessId);
+-	  ResumeThread (pi.hThread);
++	  /* The address range is taken in this child; try a new one. */
++	  if (GetLastError () == ERROR_INVALID_ADDRESS && image_retries-- > 0
++	      && TerminateProcess (pi.hProcess, EXITCODE_RETRY))
++	    {
++	      CloseHandle (pi.hThread);
++	      CloseHandle (pi.hProcess);
++	      continue;
++	    }
++	  this_errno = GetLastError () == ERROR_INVALID_ADDRESS
++		       ? EAGAIN : geterrno_from_win_error ();
++	  error ("unable to map fork executable at parent address, %E");
++	  CloseHandle (pi.hThread);
++	  hchild = pi.hProcess;
++	  dlls.release_forkables ();
++	  goto cleanup;
+ 	}
+ 
++      if (cygheap->fdtab.need_fixup_before ())
++	cygheap->fdtab.fixup_before_fork (pi.dwProcessId);
++      if (c_flags & CREATE_SUSPENDED)
++	ResumeThread (pi.hThread);
++
+       CloseHandle (pi.hThread);
+       hchild = pi.hProcess;
+ 
+diff --git a/winsup/cygwin/spawn.cc b/winsup/cygwin/spawn.cc
+index b0eeacf..c4d43b9 100644
+--- a/winsup/cygwin/spawn.cc
++++ b/winsup/cygwin/spawn.cc
+@@ -29,6 +29,7 @@ details. */
+ #include "winf.h"
+ #include "ntdll.h"
+ #include "shared_info.h"
++#include "memory_layout.h"
+ 
+ /* Add .exe to PROG if not already present and see if that exists.
+    If not, return PROG (converted from posix to win32 rules if necessary).
+@@ -557,10 +558,13 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
+ 
+       /* Depends on set call above.
+ 	 Some file types might need extra effort in the parent after CreateProcess
+-	 and before copying the datastructures to the child.  So we have to start
+-	 the child in suspend state, unfortunately, to avoid a race condition. */
++	 and before copying the datastructures to the child.  In an AppContainer,
++	 Cygwin children also need their cygheap range reserved before the loader
++	 runs.  So we have to start the child in suspend state, unfortunately, to
++	 avoid a race condition. */
++      bool in_appcontainer = appcontainer_sid () != NULL;
+       if (!newargv.win16_exe
+-	  && (!iscygwin () || mode != _P_OVERLAY
++	  && (!iscygwin () || mode != _P_OVERLAY || in_appcontainer
+ 	      || ::cygheap->fdtab.need_fixup_before ()))
+ 	c_flags |= CREATE_SUSPENDED;
+       /* If a native application should be spawned, we test here if the spawning
+@@ -633,6 +637,8 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
+       if (!iscygwin ())
+ 	init_console_handler (CTTY_IS_VALID (myself->ctty));
+ 
++      int heap_retries = 5;
++      int heap_errno = 0;
+     loop:
+       /* When ruid != euid we create the new process under the current original
+ 	 account and impersonate in child, this way maintaining the different
+@@ -726,6 +732,39 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
+ 	    }
+ 	}
+ 
++      /* With forced ASLR in an AppContainer, the child's initial allocations
++	 or loader allocations may land in the cygheap range.  Reserve it before
++	 the loader runs.  If it's already taken, retry with a new process.
++	 Otherwise fail the spawn rather than start a child without it. */
++      if (rc && in_appcontainer && iscygwin () && (c_flags & CREATE_SUSPENDED)
++	  && !VirtualAllocEx (pi.hProcess, (PVOID) CYGHEAP_STORAGE_LOW,
++			      CYGHEAP_STORAGE_HIGH - CYGHEAP_STORAGE_LOW,
++			      MEM_RESERVE, PAGE_NOACCESS))
++	{
++	  DWORD err = GetLastError ();
++	  debug_printf ("cannot reserve cygheap in child, %E");
++	  /* TerminateProcess is asynchronous, so wait for the child to exit.
++	     If it can't be terminated, it stays suspended and is never
++	     resumed. */
++	  bool gone = (TerminateProcess (pi.hProcess, EXITCODE_RETRY)
++		       || WaitForSingleObject (pi.hProcess, 0) == WAIT_OBJECT_0)
++		      && WaitForSingleObject (pi.hProcess, 5000) == WAIT_OBJECT_0;
++	  if (!gone)
++	    system_printf ("cannot terminate suspended child %u, %E",
++			   pi.dwProcessId);
++	  CloseHandle (pi.hThread);
++	  CloseHandle (pi.hProcess);
++	  if (gone && err == ERROR_INVALID_ADDRESS && heap_retries-- > 0)
++	    {
++	      cygheap->unlock ();
++	      goto loop;
++	    }
++	  heap_errno = (err == ERROR_INVALID_ADDRESS)
++		       ? EAGAIN : geterrno_from_win_error (err, ENOMEM);
++	  SetLastError (err);
++	  rc = FALSE;
++	}
++
+       if (mode != _P_OVERLAY)
+ 	SetHandleInformation (my_wr_proc_pipe, HANDLE_FLAG_INHERIT,
+ 			      HANDLE_FLAG_INHERIT);
+@@ -735,7 +774,10 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
+ 	 messages].  */
+       if (!rc)
+ 	{
+-	  __seterrno ();
++	  if (heap_errno)
++	    set_errno (heap_errno);
++	  else
++	    __seterrno ();
+ 	  syscall_printf ("CreateProcess failed, %E");
+ 	  /* If this was a failed exec, restore the saved sendsig. */
+ 	  if (reset_sendsig)

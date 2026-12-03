@@ -1,0 +1,158 @@
+From 465cc7680b7f49c62d13535cf92bcfcc80044396 Mon Sep 17 00:00:00 2001
+From: Johannes Schindelin <johannes.schindelin@gmx.de>
+Date: Wed, 18 Nov 2026 15:43:07 +0100
+Subject: [PATCH 71/N] Cygwin: fork: Handle high-entropy ASLR outside
+ AppContainers, too
+
+Currently, fork() and spawn only protect the cygheap address range
+(0x800000000-0xa00000000) from the Windows loader when the process
+runs inside an AppContainer, where Windows forces ASLR on every image.
+The same collision happens outside AppContainers, though, when the
+executable opts into high-entropy ASLR, i.e. 64-bit address space
+layout randomization that picks addresses from the full 64-bit range,
+enabled per executable by the PE flag
+IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA. The loader's early
+allocations in the child can then land in the cygheap range, and the
+child fails to fork or spawn. This affects any Cygwin program that is
+linked with GNU ld's --high-entropy-va option, or that has the flag set
+afterwards via peflags, no container required.
+
+Fix this by introducing has_aslr_risk(), which returns true in an
+AppContainer or when GetProcessMitigationPolicy() reports
+EnableHighEntropy for the current process, and use it in fork() and
+spawn instead of the AppContainer-only check.
+
+When has_aslr_risk() returns false, nothing changes. When it returns
+true, children start suspended and the cygheap range is reserved
+before the loader runs. That code path already exists for
+AppContainers.
+
+Note that the check inspects the parent process. For fork() this is
+exact, because the child runs the same executable. With spawn, the
+child may be a different program with different ASLR settings. A
+parent without high-entropy ASLR that spawns a child with it will
+still not reserve the range, so that child may fail as before. In the
+opposite case, the reservation is unnecessary but harmless, costing
+only a suspended start. Finding out the child's flags means reading
+its PE header before CreateProcess(). That is left to a later commit,
+to keep this change simple.
+
+Assisted-by: Claude Opus 5.5
+Signed-off-by: Johannes Schindelin <johannes.schindelin@gmx.de>
+---
+ winsup/cygwin/fork.cc                     | 33 ++++++++++++++++++-----
+ winsup/cygwin/local_includes/child_info.h |  2 ++
+ winsup/cygwin/spawn.cc                    | 16 +++++------
+ 3 files changed, 36 insertions(+), 15 deletions(-)
+
+diff --git a/winsup/cygwin/fork.cc b/winsup/cygwin/fork.cc
+index be3748d..b29011c 100644
+--- a/winsup/cygwin/fork.cc
++++ b/winsup/cygwin/fork.cc
+@@ -66,9 +66,27 @@ nt_fail (NTSTATUS status)
+   return false;
+ }
+ 
++/* Whether ASLR may place a new process' executable or early allocations
++   where fork expects the parent's executable or the cygheap: AppContainers
++   force ASLR on all images, and high-entropy ASLR may also place the
++   loader's allocations in the cygheap range.  This only checks the current
++   process, which is exact for fork, but not for spawning a different
++   executable. */
++bool
++has_aslr_risk ()
++{
++  PROCESS_MITIGATION_ASLR_POLICY aslr;
++
++  return appcontainer_sid ()
++	 || (GetProcessMitigationPolicy (GetCurrentProcess (),
++					 ProcessASLRPolicy, &aslr, sizeof aslr)
++	     && aslr.EnableHighEntropy);
++}
++
+ /* With forced ASLR in an AppContainer, the suspended child's executable
+    may be loaded at a different address than the parent's, and loader
+-   allocations may land in the cygheap range.  Reserve the cygheap, and if
++   allocations may land in the cygheap range.  The latter can also happen
++   with high-entropy ASLR.  Reserve the cygheap, and if
+    necessary map another view of the executable at the parent's address and
+    point the PEB and the initial thread at it.  The original view must stay
+    mapped, since the kernel still uses it when creating threads. */
+@@ -346,11 +364,12 @@ frok::parent (volatile char *stack_here)
+ 
+   /* Some file types (currently only sockets) need extra effort in the
+      parent after CreateProcess and before copying the datastructures
+-     to the child.  In an AppContainer, the executable must also be aligned
+-     before loader initialization.  So we have to start the child in suspend
+-     state, unfortunately, to avoid a race condition. */
+-  bool in_appcontainer = appcontainer_sid () != NULL;
+-  if (in_appcontainer || cygheap->fdtab.need_fixup_before ())
++     to the child.  With forced or high-entropy ASLR, the executable must
++     also be aligned and the cygheap reserved before loader initialization.
++     So we have to start the child in suspend state, unfortunately, to avoid
++     a race condition. */
++  bool aslr_risk = has_aslr_risk ();
++  if (aslr_risk || cygheap->fdtab.need_fixup_before ())
+     c_flags |= CREATE_SUSPENDED;
+ 
+   /* Remember if we need to load dynamically linked dlls.
+@@ -471,7 +490,7 @@ frok::parent (volatile char *stack_here)
+ 	  goto cleanup;
+ 	}
+ 
+-      if (in_appcontainer && !map_fork_executable (pi))
++      if (aslr_risk && !map_fork_executable (pi))
+ 	{
+ 	  /* The address range is taken in this child; try a new one. */
+ 	  if (GetLastError () == ERROR_INVALID_ADDRESS && image_retries-- > 0
+diff --git a/winsup/cygwin/local_includes/child_info.h b/winsup/cygwin/local_includes/child_info.h
+index dc0b75d..124730f 100644
+--- a/winsup/cygwin/local_includes/child_info.h
++++ b/winsup/cygwin/local_includes/child_info.h
+@@ -194,6 +194,8 @@ public:
+ 
+ extern child_info_spawn ch_spawn;
+ 
++extern bool has_aslr_risk ();
++
+ #define have_execed ch_spawn.has_execed ()
+ #define have_execed_cygwin ch_spawn.has_execed_cygwin ()
+ 
+diff --git a/winsup/cygwin/spawn.cc b/winsup/cygwin/spawn.cc
+index c4d43b9..325fcec 100644
+--- a/winsup/cygwin/spawn.cc
++++ b/winsup/cygwin/spawn.cc
+@@ -558,13 +558,13 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
+ 
+       /* Depends on set call above.
+ 	 Some file types might need extra effort in the parent after CreateProcess
+-	 and before copying the datastructures to the child.  In an AppContainer,
+-	 Cygwin children also need their cygheap range reserved before the loader
+-	 runs.  So we have to start the child in suspend state, unfortunately, to
+-	 avoid a race condition. */
+-      bool in_appcontainer = appcontainer_sid () != NULL;
++	 and before copying the datastructures to the child.  With forced or
++	 high-entropy ASLR, Cygwin children also need their cygheap range
++	 reserved before the loader runs.  So we have to start the child in
++	 suspend state, unfortunately, to avoid a race condition. */
++      bool aslr_risk = has_aslr_risk ();
+       if (!newargv.win16_exe
+-	  && (!iscygwin () || mode != _P_OVERLAY || in_appcontainer
++	  && (!iscygwin () || mode != _P_OVERLAY || aslr_risk
+ 	      || ::cygheap->fdtab.need_fixup_before ()))
+ 	c_flags |= CREATE_SUSPENDED;
+       /* If a native application should be spawned, we test here if the spawning
+@@ -732,11 +732,11 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
+ 	    }
+ 	}
+ 
+-      /* With forced ASLR in an AppContainer, the child's initial allocations
++      /* With forced or high-entropy ASLR, the child's initial allocations
+ 	 or loader allocations may land in the cygheap range.  Reserve it before
+ 	 the loader runs.  If it's already taken, retry with a new process.
+ 	 Otherwise fail the spawn rather than start a child without it. */
+-      if (rc && in_appcontainer && iscygwin () && (c_flags & CREATE_SUSPENDED)
++      if (rc && aslr_risk && iscygwin () && (c_flags & CREATE_SUSPENDED)
+ 	  && !VirtualAllocEx (pi.hProcess, (PVOID) CYGHEAP_STORAGE_LOW,
+ 			      CYGHEAP_STORAGE_HIGH - CYGHEAP_STORAGE_LOW,
+ 			      MEM_RESERVE, PAGE_NOACCESS))

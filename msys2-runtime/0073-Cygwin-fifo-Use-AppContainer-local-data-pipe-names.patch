@@ -1,0 +1,51 @@
+From 154f7a1ae735f1c4e0f0da60239442f2bd6f99af Mon Sep 17 00:00:00 2001
+From: Safet Hrbinic <safmswork@hotmail.com>
+Date: Sun, 29 Nov 2026 00:12:09 -0800
+Subject: [PATCH 73/N] Cygwin: fifo: Use AppContainer-local data-pipe names
+
+FIFO control events and shared sections are container-local, but the
+FIFO data pipes still use the global named-pipe namespace. Ordinary
+AppContainers can be denied access when creating these pipes, and
+independent container control states can target the same global data
+pipe.
+
+Prefix the cached FIFO pipe name with LOCAL\ in AppContainers and
+include the prefix in its buffer allocation. Creation, opening and
+waiting then use the same container-local name. Windows supplies the
+container identity, allowing processes in one container to communicate
+without adding a PID or changing names outside AppContainers.
+
+Reproduced the baseline access-denied failure and passed 74 checks with
+the patched DLL, including separate reader/writer processes, host and
+two-container isolation, wait-by-name and 32 concurrent writers.
+
+Addresses: https://github.com/git-for-windows/msys2-runtime/pull/148#discussion_r4607172014
+Signed-off-by: Safet Hrbinic <safmswork@hotmail.com>
+---
+ winsup/cygwin/fhandler/fifo.cc | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/winsup/cygwin/fhandler/fifo.cc b/winsup/cygwin/fhandler/fifo.cc
+index 15117db..67a6a74 100644
+--- a/winsup/cygwin/fhandler/fifo.cc
++++ b/winsup/cygwin/fhandler/fifo.cc
+@@ -145,13 +145,16 @@ fhandler_fifo::get_pipe_name ()
+ {
+   if (!pipe_name_buf)
+     {
+-      pipe_name.Length = CYGWIN_FIFO_PIPE_NAME_LEN * sizeof (WCHAR);
++      PCWSTR prefix = appcontainer_sid () ? L"LOCAL\\" : L"";
++      pipe_name.Length = (CYGWIN_FIFO_PIPE_NAME_LEN + wcslen (prefix))
++			 * sizeof (WCHAR);
+       pipe_name.MaximumLength = pipe_name.Length + sizeof (WCHAR);
+       pipe_name_buf = (PWCHAR) cmalloc_abort (HEAP_STR,
+ 					      pipe_name.MaximumLength);
+       pipe_name.Buffer = pipe_name_buf;
+-      __small_swprintf (pipe_name_buf, L"%S-fifo.%08x.%016X",
+-			&cygheap->installation_key, get_dev (), get_ino ());
++      __small_swprintf (pipe_name_buf, L"%W%S-fifo.%08x.%016X",
++			prefix, &cygheap->installation_key, get_dev (),
++			get_ino ());
+     }
+   return &pipe_name;
+ }

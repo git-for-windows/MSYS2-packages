@@ -4,7 +4,7 @@
 pkgbase=msys2-runtime
 pkgname=('msys2-runtime' 'msys2-runtime-devel')
 pkgver=3.6.12
-pkgrel=1
+pkgrel=2
 pkgdesc="Cygwin POSIX emulation engine"
 arch=('x86_64')
 url="https://www.cygwin.com/"
@@ -89,9 +89,24 @@ source=('msys2-runtime'::git+https://github.com/cygwin/cygwin#tag=cygwin-${pkgve
         0058-WIP-Handle-8-bit-characters-under-LOCALE-C.patch
         0059-Make-paths-WCS-MBS-conversion-explicit.patch
         0060-msys2-runtime-restore-fast-path-for-current-user-pri.patch
-        0061-Change-the-default-base-address-for-x86_64.patch)
+        0061-Change-the-default-base-address-for-x86_64.patch
+        0062-fixup-Add-AGENTS.md-with-comprehensive-project-conte.patch
+        0063-fixup-Add-AGENTS.md-with-comprehensive-project-conte.patch
+        0064-Cygwin-uinfo-honor-nsswitch.conf-when-SAM-access-is-.patch
+        0065-Cygwin-Support-AppContainers-namespaces-for-shared-o.patch
+        0066-Cygwin-socket-Keep-the-socket-event-table-in-the-Ses.patch
+        0067-Cygwin-pipe-fall-back-to-the-AppContainer-s-pipe-nam.patch
+        0068-Cygwin-pipes-nt_create-stop-retrying-after-unexpecte.patch
+        0069-Cygwin-pipes-stop-retrying-forever-after-access-deni.patch
+        0070-Cygwin-fork-Handle-forced-ASLR-in-AppContainers.patch
+        0071-Cygwin-fork-Handle-high-entropy-ASLR-outside-AppCont.patch
+        0072-Cygwin-spawn-Check-the-child-s-high-entropy-VA-flag.patch
+        0073-Cygwin-fifo-Use-AppContainer-local-data-pipe-names.patch
+        0074-Cygwin-pty-Make-the-master-control-pipe-usable-in-Ap.patch
+        0075-Cygwin-acl-Grant-AppContainer-access-to-pty-objects.patch
+        0076-Cygwin-fork-Log-when-the-child-s-executable-is-remap.patch)
 sha256sums=('adb4d73a9457928bc9366799f04d0766207d0fb268b00de6f27ab86065d8b5a4'
-            'f837a4f66842f23aee9cd5d970a23294bfd974422061bb479e3aaafb201e6d14'
+            '4761deb0d9131ab274b478761b6fe205560f7b0168b2afb6e29d00c72e329ad3'
             'dbd17907ea3d62c306590874a5527603360b87dcf3829098bcea64a47a64d4a1'
             '5f0ca179a559d0206641b24f9f8ed78dd79c3aa35c279287ebfd611e1ddd4024'
             '0be93b93843442521ee402925ffd521ec0e29ec4ceaeaf7e9e412b69ac789ba3'
@@ -152,7 +167,22 @@ sha256sums=('adb4d73a9457928bc9366799f04d0766207d0fb268b00de6f27ab86065d8b5a4'
             'aa7997cd14fec97214eb86bb2c2e09c7008dd4deeb0d4b2b9ed37f322c4614c6'
             '4055b0f22c927ffc64e4f0da81de9c8ec082945eb22fedd232891adc84851ffb'
             '5c80cee434f2785ca0cd5102809e7debed846a0708ef11100b9d4dd3400988e8'
-            '124a57c49a8e65595ea01f3b8ca150ca2832bcbabe8ea0dd6f6eab10d5df7e1e')
+            '124a57c49a8e65595ea01f3b8ca150ca2832bcbabe8ea0dd6f6eab10d5df7e1e'
+            '7205aa78babf4a5c63862f919eab97a040a57fbea4bec0c882dc843163a8103b'
+            '5d89228f7775aea3db546c3407a7532fe25a74e0b0a9adf8248cab1adf0f588e'
+            'cf1558724fefcb9be2663e92adef32246dc3baca7a52e6993c8fd64d9ad11365'
+            '3fe6a3f308a6263b586e0862c6c8d4454ddb8362009d951a754460dc849a69fe'
+            '172b44814bce4a8cca4ee72a7dfd7fde55b41db1aea964e6fee04bf3f297eff4'
+            'b861bbc6f23132602ae4cfcf6719bb4c0312bacde89006035b16680cc430515d'
+            'ef8ad5feeb440a881a19f991aac112a3facefd1831b4beb04f316768ebd2d7b1'
+            '1948423afd71c32875243e8175e5d7e6787d2beb91181a84048f19ba629e8c69'
+            '9a6da80ec290138f1a398d81140847f0531fd0434854be7d0cb2a88ae1a38885'
+            '9289f738af97b408fd65c8e0ff622b8c35c4a73ba3b8de87fab0e3255d3bc2a1'
+            'f8318e733dfbd03a76e3b0adca15b8ce1c597ee0b099dae84aa834f1bfd0ca64'
+            'e69fa8cc2cae4f472943fda978f006e7c8f0d887a7158a9da272d9d2874a28f7'
+            '400fa1b5303cd2d9e25b344493afd402dd2fcbbd4da03172be768edd8e12560c'
+            '080ac1fdd9627eff190dd565c6c42fe378ab0d79985d397517c71eb6d4931aea'
+            '541589e0c8a344fb6a632e341425a247f46149efa30cacf150dc9dba31bcc877')
 
 # Helper macros to help make tasks easier #
 apply_patch_with_msg() {
@@ -268,7 +298,22 @@ prepare() {
   0058-WIP-Handle-8-bit-characters-under-LOCALE-C.patch \
   0059-Make-paths-WCS-MBS-conversion-explicit.patch \
   0060-msys2-runtime-restore-fast-path-for-current-user-pri.patch \
-  0061-Change-the-default-base-address-for-x86_64.patch
+  0061-Change-the-default-base-address-for-x86_64.patch \
+  0062-fixup-Add-AGENTS.md-with-comprehensive-project-conte.patch \
+  0063-fixup-Add-AGENTS.md-with-comprehensive-project-conte.patch \
+  0064-Cygwin-uinfo-honor-nsswitch.conf-when-SAM-access-is-.patch \
+  0065-Cygwin-Support-AppContainers-namespaces-for-shared-o.patch \
+  0066-Cygwin-socket-Keep-the-socket-event-table-in-the-Ses.patch \
+  0067-Cygwin-pipe-fall-back-to-the-AppContainer-s-pipe-nam.patch \
+  0068-Cygwin-pipes-nt_create-stop-retrying-after-unexpecte.patch \
+  0069-Cygwin-pipes-stop-retrying-forever-after-access-deni.patch \
+  0070-Cygwin-fork-Handle-forced-ASLR-in-AppContainers.patch \
+  0071-Cygwin-fork-Handle-high-entropy-ASLR-outside-AppCont.patch \
+  0072-Cygwin-spawn-Check-the-child-s-high-entropy-VA-flag.patch \
+  0073-Cygwin-fifo-Use-AppContainer-local-data-pipe-names.patch \
+  0074-Cygwin-pty-Make-the-master-control-pipe-usable-in-Ap.patch \
+  0075-Cygwin-acl-Grant-AppContainer-access-to-pty-objects.patch \
+  0076-Cygwin-fork-Log-when-the-child-s-executable-is-remap.patch
 }
 
 build() {
