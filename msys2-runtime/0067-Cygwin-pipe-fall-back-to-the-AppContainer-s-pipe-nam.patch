@@ -1,0 +1,159 @@
+From 70b904c03135eed72d664b26113324eabc501806 Mon Sep 17 00:00:00 2001
+From: Johannes Schindelin <johannes.schindelin@gmx.de>
+Date: Tue, 17 Nov 2026 10:27:31 +0100
+Subject: [PATCH 67/N] Cygwin: pipe: fall back to the AppContainer's pipe
+ namespace
+
+An AppContainer is the Windows sandbox used for packaged apps and for
+process isolation, e.g. by Microsoft's MXC process-container SDK.
+Processes running inside one are denied access to most global objects.
+
+Every Cygwin process creates a named pipe at startup to receive
+signals. Inside an AppContainer, creating that pipe in the root of the
+pipe namespace fails with ERROR_ACCESS_DENIED. As a result, the process
+aborts with "couldn't create signal pipe, Win32 error 5" before any
+user code runs.
+
+pipe(2) uses a second code path that calls NtCreateNamedPipeFile()
+directly, and it runs into the same denial. That path treats the
+failure as a name collision and keeps retrying with new names, so
+every shell pipeline and command substitution hangs.
+
+According to the Remarks section of the CreateNamedPipe()
+documentation, pipe names inside an app container must use the
+`\\.\pipe\LOCAL\` prefix, which maps to the container's private object
+namespace:
+
+https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createnamedpipea
+
+Therefore, when creating a pipe under its usual global name is denied
+and the process runs with an AppContainer token, retry once with that
+prefix inserted. This applies to fhandler_pipe::create(), which the
+signal pipe and the pty data pipes use, and to nt_create(), which
+pipe(2) uses. In nt_create() the name is relative to the root of the
+named pipe file system, so "LOCAL\" goes at its very start. Safet
+Hrbinic's earlier upstream patch used the same form:
+https://inbox.sourceware.org/cygwin-patches/BN8PR19MB2434A4581D66A73541354FA5A4722@BN8PR19MB2434.namprd19.prod.outlook.com/
+dll_crt0_0() opens the token before the signal pipe is created, so the
+token is already available at that point.
+
+Inserting "LOCAL\" moves the name six bytes (or characters) to the
+right within its MAX_PATH-sized stack buffer. This cannot overflow:
+all callers are internal and use fixed name formats. In
+fhandler_pipe::create(), the longest name is about 75 bytes. That
+covers the "\\.\pipe\cygwin-" prefix, an installation key of at most
+17 characters, the process ID with its separators, and a suffix of at
+most about 29 characters such as "pty<N>-from-master-nat" or "pipe-0x"
+followed by 16 hex digits. In nt_create(), the name lacks the
+"\\.\pipe\" part and ends in "pipe-nt-0x" plus 16 hex digits, which
+comes to about 55 characters. Even with the six extra, both stay far
+below 260. The code that builds the names already relies on these
+bounds without checking the length, so this adds no new assumption.
+
+In fhandler_pipe::create(), the move includes the terminating NUL. In
+nt_create(), only the fixed prefix is moved. The variable suffix is
+rewritten after it on every attempt, which also terminates the string
+again, and the counted length is recomputed before each call.
+
+get_mtx_name() derives the name of the mutex that serializes reads and
+writes of a pipe across processes from the pipe's kernel object name,
+as reported by NtQueryObject(). It expects the process ID and
+"pipe-nt-0x<id>" to follow the first dash in that name. However, a pipe
+created inside an AppContainer with the "LOCAL\" prefix lives below
+\Sessions\<n>\AppContainerNamedObjects\<SID>\ (see
+https://stackoverflow.com/questions/65577832), and that SID
+(S-1-15-2-...) contains dashes. Parsing the name would fail, the mutex
+would be created without a name, and a process that inherits the pipe
+as its native standard I/O would not share the original pipe's mutex.
+Therefore, get_mtx_name() now looks for the dash only in the last
+component of the name, which is the part that Cygwin chose.
+
+Falling back, rather than always using the prefix inside an
+AppContainer, leaves the behavior unchanged wherever creating global
+pipes works. Not every AppContainer-based sandbox denies it (e.g. bash
+started fine under MXC on Windows 11, which uses a different container
+type, even without this change), and the global namespace is the one
+shared with processes outside the container.
+
+FIFOs and the pty control pipe create their pipes on their own and are
+handled separately. AF_UNIX sockets need no change: the implementation
+built by default uses loopback sockets, while the named-pipe one is only
+compiled when __WITH_AF_UNIX is defined, which it is not.
+
+Assisted-by: Claude Opus 5.5
+Signed-off-by: Johannes Schindelin <johannes.schindelin@gmx.de>
+---
+ winsup/cygwin/fhandler/pipe.cc | 32 +++++++++++++++++++++++++++++++-
+ 1 file changed, 31 insertions(+), 1 deletion(-)
+
+diff --git a/winsup/cygwin/fhandler/pipe.cc b/winsup/cygwin/fhandler/pipe.cc
+index 11ef78c..4fd5deb 100644
+--- a/winsup/cygwin/fhandler/pipe.cc
++++ b/winsup/cygwin/fhandler/pipe.cc
+@@ -217,7 +217,9 @@ get_mtx_name (HANDLE h, const char *io, char *name)
+   if (!NT_SUCCESS (status) || !ntfn->Name.Buffer)
+     return NULL;
+   ntfn->Name.Buffer[ntfn->Name.Length / sizeof (WCHAR)] = L'\0';
+-  WCHAR *p = wcschr (ntfn->Name.Buffer, L'-');
++  /* only look at the last path component */
++  WCHAR *p = wcsrchr (ntfn->Name.Buffer, L'\\');
++  p = wcschr (p ? p + 1 : ntfn->Name.Buffer, L'-');
+   if (p == NULL)
+     return NULL;
+   if (2 != swscanf (p, L"-%u-pipe-nt-0x%x", &pid, &uniq_id))
+@@ -850,6 +852,7 @@ fhandler_pipe::create (LPSECURITY_ATTRIBUTES sa_ptr, PHANDLE r, PHANDLE w,
+      Retrying will probably never be necessary, but we want
+      to be as robust as possible.  */
+   DWORD err = 0;
++  bool local = false;
+   while (r && !*r)
+     {
+       static volatile ULONG pipe_unique_id;
+@@ -900,6 +903,20 @@ fhandler_pipe::create (LPSECURITY_ATTRIBUTES sa_ptr, PHANDLE r, PHANDLE w,
+ 	    *r = NULL;
+ 	  break;
+ 	case ERROR_ACCESS_DENIED:
++	  /* An AppContainer process may be denied creating pipes in the
++	     global namespace.  Retry in its private one, which the
++	     "LOCAL\" prefix maps to.  */
++	  if (!local && appcontainer_sid ())
++	    {
++	      char *p = pipename + strlen ("\\\\.\\pipe\\");
++	      memmove (p + 6, p, strlen (p) + 1);
++	      memcpy (p, "LOCAL\\", 6);
++	      len += 6;
++	      local = true;
++	      debug_printf ("pipe access denied, retrying as %s", pipename);
++	      *r = NULL;
++	      break;
++	    }
+ 	  /* The pipe is already open with incompatible parameters.
+ 	     Pick a new name and retry.  */
+ 	  debug_printf ("pipe access denied%s", !name ? ", retrying" : "");
+@@ -1077,6 +1094,7 @@ nt_create (LPSECURITY_ATTRIBUTES sa_ptr, HANDLE &r, HANDLE &w, DWORD psize,
+      Retrying will probably never be necessary, but we want
+      to be as robust as possible.  */
+   NTSTATUS err = STATUS_SUCCESS;
++  bool local = false;
+   while (!r)
+     {
+       static volatile ULONG pipe_unique_id;
+@@ -1123,6 +1141,18 @@ nt_create (LPSECURITY_ATTRIBUTES sa_ptr, HANDLE &r, HANDLE &w, DWORD psize,
+ 	  r = NULL;
+ 	  break;
+ 	case STATUS_ACCESS_DENIED:
++	  /* See fhandler_pipe::create: retry in the AppContainer's private
++	     namespace, which the named pipe file system maps "LOCAL\" to. */
++	  if (!local && appcontainer_sid ())
++	    {
++	      memmove (pipename_buf + 6, pipename_buf, len * sizeof (WCHAR));
++	      memcpy (pipename_buf, L"LOCAL\\", 6 * sizeof (WCHAR));
++	      len += 6;
++	      local = true;
++	      debug_printf ("pipe access denied, retrying in LOCAL\\");
++	      r = NULL;
++	      break;
++	    }
+ 	  /* The pipe is already open with incompatible parameters.
+ 	     Pick a new name and retry.  */
+ 	  debug_printf ("pipe access denied, retrying");

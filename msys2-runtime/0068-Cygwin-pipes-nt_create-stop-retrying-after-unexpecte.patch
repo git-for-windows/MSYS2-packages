@@ -1,0 +1,41 @@
+From dd75b444216c976b864b8a8dc5908751f4294a82 Mon Sep 17 00:00:00 2001
+From: Johannes Schindelin <johannes.schindelin@gmx.de>
+Date: Thu, 19 Nov 2026 13:41:26 +0100
+Subject: [PATCH 68/N] Cygwin: pipes: nt_create: stop retrying after
+ unexpected errors
+
+nt_create() keeps calling NtCreateNamedPipeFile() with a fresh pipe
+name as long as the read handle is NULL, so a name collision does not
+make pipe(2) fail. Any other unexpected status is supposed to end the
+attempt: the status is recorded and the read handle is reset.
+
+Before 82643bd18e20, that reset set the read handle to
+INVALID_HANDLE_VALUE, which ended the loop. That commit changed it to
+NULL so that callers would not get INVALID_HANDLE_VALUE back. But NULL
+is exactly the loop's retry condition. As a result, pipe(2) never fails
+with an errno on such errors. It spins forever trying new pipe names
+instead.
+
+Stop looping once an error has been recorded. That way, the error is
+returned as intended and the read handle stays NULL.
+
+Fixes: 82643bd18e20 ("Cygwin: pipes: nt_create: set read handle to NULL in error case")
+Assisted-by: Claude Opus 5.5
+Signed-off-by: Johannes Schindelin <johannes.schindelin@gmx.de>
+---
+ winsup/cygwin/fhandler/pipe.cc | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/winsup/cygwin/fhandler/pipe.cc b/winsup/cygwin/fhandler/pipe.cc
+index 4fd5deb..465bb03 100644
+--- a/winsup/cygwin/fhandler/pipe.cc
++++ b/winsup/cygwin/fhandler/pipe.cc
+@@ -1095,7 +1095,7 @@ nt_create (LPSECURITY_ATTRIBUTES sa_ptr, HANDLE &r, HANDLE &w, DWORD psize,
+      to be as robust as possible.  */
+   NTSTATUS err = STATUS_SUCCESS;
+   bool local = false;
+-  while (!r)
++  while (!r && !err)
+     {
+       static volatile ULONG pipe_unique_id;
+       LONG id = InterlockedIncrement ((LONG *) &pipe_unique_id);

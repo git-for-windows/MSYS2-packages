@@ -1,0 +1,39 @@
+From d055a8e63e5e644b7206b0f02e4c442213639627 Mon Sep 17 00:00:00 2001
+From: Safet Hrbinic <safmswork@hotmail.com>
+Date: Wed, 2 Dec 2026 21:57:42 -0800
+Subject: [PATCH 76/N] Cygwin: fork: Log when the child's executable is
+ remapped
+
+When ASLR loads a forked child's executable at a different address than
+the parent's, map_fork_executable() maps another view of it at the
+parent's address and points the child at that view. Nothing records
+whether this path ran, so a successful test run cannot show whether it
+exercised the remap or merely never needed it. This was pointed out in
+the review of https://github.com/msys2/msys2-runtime/pull/403.
+
+Log both addresses with debug_printf() when the remap is needed, so
+that strace output shows it. Inside an AppContainer, a test program
+that forks five times logged the remap for every fork, each time from
+a different address, and all forks succeeded. Outside of AppContainers,
+nothing is logged, because the executable is loaded at the parent's
+address.
+
+Assisted-by: Claude Opus 5.5
+Signed-off-by: Safet Hrbinic <safmswork@hotmail.com>
+---
+ winsup/cygwin/fork.cc | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/winsup/cygwin/fork.cc b/winsup/cygwin/fork.cc
+index a931a10..293b759 100644
+--- a/winsup/cygwin/fork.cc
++++ b/winsup/cygwin/fork.cc
+@@ -110,6 +110,8 @@ map_fork_executable (const PROCESS_INFORMATION &pi)
+     return false;
+   if (image == mapped)
+     return true;
++  debug_printf ("child executable loaded at %p, remapping it at %p",
++		image, mapped);
+ 
+   /* The register holding the initial thread's start address. */
+ #if defined (__x86_64__)

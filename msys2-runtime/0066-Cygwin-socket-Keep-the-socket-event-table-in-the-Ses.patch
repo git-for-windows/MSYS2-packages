@@ -1,0 +1,163 @@
+From f641455ab5bd200157cec154a5f540601fdddd33 Mon Sep 17 00:00:00 2001
+From: Safet Hrbinic <safmswork@hotmail.com>
+Date: Fri, 13 Nov 2026 01:24:27 -0800
+Subject: [PATCH 66/N] Cygwin: socket: Keep the socket event table in the
+ Session namespace
+
+With the previous commit, an AppContainer keeps its shared objects in
+its own private namespace. The socket event table needs to be private
+to the container as well, so that sockets inside and outside the
+container cannot interfere with each other.
+
+Each socket owns a slot in a table of `wsa_event` structures, through
+which all processes holding the socket share its pending network
+events. A slot is protected by a named mutex in the Windows Session's
+shared object directory, and a slot whose mutex cannot be opened is
+considered free. The table, however, lives in the `.cygwin_dll_common`
+section, which is shared by every process loading the DLL, in an
+AppContainer or not.
+
+So a process inside the container cannot open the mutexes of sockets
+outside of it, takes their slots as free and reuses them, and vice
+versa. Two unrelated sockets then overwrite each other's event state.
+
+The solution is to move the table, and the serial number counter next
+to it, into a named section in the same directory as the mutexes, so
+that both are shared by the same processes. Outside an AppContainer
+this changes nothing in practice, as the mutexes were already
+per-session. The section is created on first use, and its handle is
+kept open for the lifetime of the process, because a section loses its
+name once its last handle is closed, and an exec'ed child would then
+create a new, empty table.
+
+As the section may be mapped at a different address in a forked or
+exec'ed child, we will also remember the slot index and recompute the
+`wsock_events` pointer from it after fork and exec.
+
+Signed-off-by: Safet Hrbinic <safmswork@hotmail.com>
+Signed-off-by: Johannes Schindelin <johannes.schindelin@gmx.de>
+---
+ winsup/cygwin/fhandler/socket_inet.cc   | 50 +++++++++++++++++++++++--
+ winsup/cygwin/local_includes/fhandler.h |  1 +
+ 2 files changed, 47 insertions(+), 4 deletions(-)
+
+diff --git a/winsup/cygwin/fhandler/socket_inet.cc b/winsup/cygwin/fhandler/socket_inet.cc
+index 5ed0cb0..cdb2b6e 100644
+--- a/winsup/cygwin/fhandler/socket_inet.cc
++++ b/winsup/cygwin/fhandler/socket_inet.cc
+@@ -70,12 +70,49 @@
+       ReleaseMutex (wsock_mtx); \
+     }
+ 
+-static wsa_event wsa_events[NUM_SOCKS] __attribute__((section (".cygwin_dll_common"), shared));
++struct wsa_shared_data
++{
++  LONG socket_serial_number;
++  wsa_event events[NUM_SOCKS];
++};
+ 
+-static LONG socket_serial_number __attribute__((section (".cygwin_dll_common"), shared));
++static wsa_shared_data NO_COPY *wsa_shared;
+ 
+ static HANDLE wsa_slot_mtx;
+ 
++/* Map the socket table lazily from the session namespace, so it is shared
++   with exactly the processes which can see the per-socket mutexes. */
++static wsa_shared_data *
++wsa_table ()
++{
++  if (!wsa_shared)
++    {
++      UNICODE_STRING uname;
++      OBJECT_ATTRIBUTES attr;
++      LARGE_INTEGER size = { .QuadPart = sizeof (wsa_shared_data) };
++      HANDLE h;
++
++      RtlInitUnicodeString (&uname, L"socket-events.1");
++      InitializeObjectAttributes (&attr, &uname, OBJ_OPENIF,
++				  get_session_parent_dir (),
++				  everyone_sd (SECTION_ALL_ACCESS));
++      NTSTATUS status = NtCreateSection (&h, SECTION_ALL_ACCESS, &attr, &size,
++					 PAGE_READWRITE, SEC_COMMIT, NULL);
++      if (!NT_SUCCESS (status))
++	api_fatal ("Couldn't create/open shared socket table: %y", status);
++      /* Keep the handle open, otherwise the name vanishes with it. */
++      PVOID p = MapViewOfFile (h, FILE_MAP_WRITE, 0, 0, 0);
++      if (!p)
++	api_fatal ("Couldn't map shared socket table: %E");
++      if (InterlockedCompareExchangePointer ((PVOID *) &wsa_shared, p, NULL))
++	{
++	  UnmapViewOfFile (p);
++	  NtClose (h);
++	}
++    }
++  return wsa_shared;
++}
++
+ static PWCHAR
+ sock_shared_name (PWCHAR buf, LONG num)
+ {
+@@ -86,6 +123,7 @@ sock_shared_name (PWCHAR buf, LONG num)
+ static wsa_event *
+ search_wsa_event_slot (LONG new_serial_number)
+ {
++  wsa_event *wsa_events = wsa_table ()->events;
+   WCHAR name[32], searchname[32];
+   UNICODE_STRING uname;
+   OBJECT_ATTRIBUTES attr;
+@@ -185,6 +223,7 @@ get_ext_funcptr (SOCKET sock, void *funcptr)
+ fhandler_socket_wsock::fhandler_socket_wsock () :
+   fhandler_socket (),
+   wsock_events (NULL),
++  wsock_slot (0),
+   wsock_mtx (NULL),
+   wsock_evt (NULL),
+   status (),
+@@ -211,9 +250,9 @@ fhandler_socket_wsock::init_events ()
+   do
+     {
+       new_serial_number =
+-	InterlockedIncrement (&socket_serial_number);
++	InterlockedIncrement (&wsa_table ()->socket_serial_number);
+       if (!new_serial_number)	/* 0 is reserved for global mutex */
+-	InterlockedIncrement (&socket_serial_number);
++	InterlockedIncrement (&wsa_table ()->socket_serial_number);
+       set_ino (new_serial_number);
+       RtlInitUnicodeString (&uname, sock_shared_name (name, new_serial_number));
+       InitializeObjectAttributes (&attr, &uname, OBJ_INHERIT | OBJ_OPENIF,
+@@ -253,6 +292,7 @@ fhandler_socket_wsock::init_events ()
+       NtClose (wsock_mtx);
+       return false;
+     }
++  wsock_slot = wsock_events - wsa_table ()->events;
+   if (get_socket_type () == SOCK_DGRAM)
+     wsock_events->events = FD_WRITE;
+   return true;
+@@ -503,6 +543,7 @@ fhandler_socket_wsock::fixup_before_fork_exec (DWORD win_pid)
+ void
+ fhandler_socket_wsock::fixup_after_fork (HANDLE parent)
+ {
++  wsock_events = wsa_table ()->events + wsock_slot;
+   fork_fixup (parent, wsock_mtx, "wsock_mtx");
+   fork_fixup (parent, wsock_evt, "wsock_evt");
+ 
+@@ -533,6 +574,7 @@ fhandler_socket_wsock::fixup_after_fork (HANDLE parent)
+ void
+ fhandler_socket_wsock::fixup_after_exec ()
+ {
++  wsock_events = wsa_table ()->events + wsock_slot;
+   if (need_fixup_before () && !close_on_exec ())
+     fixup_after_fork (NULL);	/* No parent handle required. */
+ }
+diff --git a/winsup/cygwin/local_includes/fhandler.h b/winsup/cygwin/local_includes/fhandler.h
+index b7341f2..770f8f4 100644
+--- a/winsup/cygwin/local_includes/fhandler.h
++++ b/winsup/cygwin/local_includes/fhandler.h
+@@ -659,6 +659,7 @@ class fhandler_socket_wsock: public fhandler_socket
+ 
+  protected:
+   wsa_event *wsock_events;
++  unsigned int wsock_slot;
+   HANDLE wsock_mtx;
+   HANDLE wsock_evt;
+   bool init_events ();

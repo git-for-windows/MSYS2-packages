@@ -1,0 +1,109 @@
+From 8c80e592e8c5d0b66f4c4c39ccf825277170b877 Mon Sep 17 00:00:00 2001
+From: Johannes Schindelin <johannes.schindelin@gmx.de>
+Date: Thu, 19 Nov 2026 13:48:28 +0100
+Subject: [PATCH 69/N] Cygwin: pipes: stop retrying forever after "access
+ denied"
+
+Cygwin creates pipes in fhandler_pipe::create() and nt_create(). Each
+picks a unique name, tries to create the first instance of a pipe with
+that name, and retries with a new name if that fails. When it fails
+with "access denied", both loops assume that the name is already taken
+and retry without limit. The CreateNamedPipe() documentation supports
+that assumption: creating a second instance of a pipe with
+FILE_FLAG_FIRST_PIPE_INSTANCE fails with ERROR_ACCESS_DENIED, see
+https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createnamedpipea
+
+However, the same error is reported when the caller may not create
+pipes there at all, e.g. in a sandboxed process (Windows AppContainer).
+In that case every new name is denied as well, and the loop never ends.
+This happened inside a Microsoft MXC AppContainer before nt_create()
+learned to fall back to the "LOCAL\" pipe namespace. pipe(2) made about
+117,000 attempts in 15 seconds and never returned, so even "echo x |
+read y" or a command substitution hung bash. The fallback fixes only
+that sandbox. Any setup where the fallback is unavailable, or also
+denied, would still hang.
+
+So give up after 8 retries following "access denied" and report the
+error, e.g. let pipe(2) fail with EACCES. In nt_create(), this relies
+on the preceding commit, which makes the loop stop on errors. The
+one-time "LOCAL\" retry in AppContainers does not count toward the
+limit.
+
+Eight attempts are plenty for real name clashes. The name contains the
+process ID and a per-process counter that increments on every attempt.
+A clash therefore needs a leftover pipe from an earlier process with
+the same ID and the same counter value, and several such clashes in a
+row are practically impossible.
+
+Assisted-by: Claude Opus 5.5
+Signed-off-by: Johannes Schindelin <johannes.schindelin@gmx.de>
+---
+ winsup/cygwin/fhandler/pipe.cc | 27 +++++++++++++++++++++------
+ 1 file changed, 21 insertions(+), 6 deletions(-)
+
+diff --git a/winsup/cygwin/fhandler/pipe.cc b/winsup/cygwin/fhandler/pipe.cc
+index 465bb03..d0544d1 100644
+--- a/winsup/cygwin/fhandler/pipe.cc
++++ b/winsup/cygwin/fhandler/pipe.cc
+@@ -806,6 +806,11 @@ fhandler_pipe::close (int flag)
+ #define PIPE_INTRO "\\\\.\\pipe\\cygwin-"
+ #endif
+ 
++/* How often to pick a new name when creating a pipe is denied.  A real
++   name clash is rare enough that a few attempts suffice, while a denial
++   by policy would otherwise be retried forever.  */
++#define PIPE_ACCESS_DENIED_RETRIES 8
++
+ /* Create a pipe, and return handles to the read and write ends,
+    just like CreatePipe, but ensure that the write end permits
+    FILE_READ_ATTRIBUTES access, on later versions of win32 where
+@@ -853,6 +858,7 @@ fhandler_pipe::create (LPSECURITY_ATTRIBUTES sa_ptr, PHANDLE r, PHANDLE w,
+      to be as robust as possible.  */
+   DWORD err = 0;
+   bool local = false;
++  int denied = 0;
+   while (r && !*r)
+     {
+       static volatile ULONG pipe_unique_id;
+@@ -919,9 +925,13 @@ fhandler_pipe::create (LPSECURITY_ATTRIBUTES sa_ptr, PHANDLE r, PHANDLE w,
+ 	    }
+ 	  /* The pipe is already open with incompatible parameters.
+ 	     Pick a new name and retry.  */
+-	  debug_printf ("pipe access denied%s", !name ? ", retrying" : "");
+-	  if (!name)
+-	    *r = NULL;
++	  if (!name && ++denied < PIPE_ACCESS_DENIED_RETRIES)
++	    {
++	      debug_printf ("pipe access denied, retrying");
++	      *r = NULL;
++	    }
++	  else
++	    debug_printf ("pipe access denied");
+ 	  break;
+ 	default:
+ 	  {
+@@ -1095,6 +1105,7 @@ nt_create (LPSECURITY_ATTRIBUTES sa_ptr, HANDLE &r, HANDLE &w, DWORD psize,
+      to be as robust as possible.  */
+   NTSTATUS err = STATUS_SUCCESS;
+   bool local = false;
++  int denied = 0;
+   while (!r && !err)
+     {
+       static volatile ULONG pipe_unique_id;
+@@ -1155,9 +1166,13 @@ nt_create (LPSECURITY_ATTRIBUTES sa_ptr, HANDLE &r, HANDLE &w, DWORD psize,
+ 	    }
+ 	  /* The pipe is already open with incompatible parameters.
+ 	     Pick a new name and retry.  */
+-	  debug_printf ("pipe access denied, retrying");
+-	  r = NULL;
+-	  break;
++	  if (++denied < PIPE_ACCESS_DENIED_RETRIES)
++	    {
++	      debug_printf ("pipe access denied, retrying");
++	      r = NULL;
++	      break;
++	    }
++	  fallthrough;
+ 	default:
+ 	  {
+ 	    err = status;

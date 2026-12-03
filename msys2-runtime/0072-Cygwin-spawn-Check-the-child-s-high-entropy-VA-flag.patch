@@ -1,0 +1,152 @@
+From 4a2400ab43c462ebbdfbf60d8339c2d5b94ae7f6 Mon Sep 17 00:00:00 2001
+From: Safet Hrbinic <safmswork@hotmail.com>
+Date: Wed, 2 Dec 2026 20:58:38 -0800
+Subject: [PATCH 72/N] Cygwin: spawn: Check the child's high-entropy VA flag
+
+The preceding commit makes fork and spawn reserve the cygheap address
+range in a new child before the Windows loader runs whenever
+has_aslr_risk() says so. For spawn and exec, that check looks at the
+wrong process: has_aslr_risk() inspects the current process, but the
+child may be a different executable. A parent linked without
+high-entropy VA can start a child that has it, and then nothing is
+reserved. Such mixed setups arise whenever a Cygwin program linked
+with the flag is started by one without it, e.g. from bash.
+
+In a reproducer, a bash.exe with the high-entropy VA flag cleared
+started, 1000 times in a row, a bash.exe with the flag set (as were its
+DLLs) running a few forks and spawns. With only the parent checked, 11
+runs failed, 10 of them with the child dying in "child_copy: cygheap
+read copy failed, 0x0..0x800025F50, done 0, [...] Win32 error 299".
+With the range reserved for every Cygwin child, none failed.
+
+av::setup() already maps the start of the executable to find out
+whether it is a Cygwin program. Read the
+IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA flag from its PE optional
+header there as well, and make spawn reserve the range when running in
+an AppContainer, where Windows forces ASLR on every image, or when the
+child has the flag. Outside AppContainers, the decision now follows the
+child executable alone: a parent without the flag protects a child
+that has it, and a parent with the flag no longer pays for a suspended
+start of a child that lacks it. If the header is not read, the flag is
+treated as unset. fork() keeps using has_aslr_risk(), which is exact
+there, because the child runs the same executable as the parent.
+
+For executables on a mount with the "cygexec" option, av::setup() does
+not open the file at all: that option exists precisely to declare every
+file there a Cygwin executable and to skip the check. The flag is
+therefore treated as unset, and outside an AppContainer such a child
+does not get the cygheap range reserved. This is deliberate: reading
+the file would defeat the purpose of the option, few setups use it
+(MSYS2's default /etc/fstab does not), and inside an AppContainer the
+range is reserved regardless.
+
+Also log the decision with debug_printf(), so that it shows up in
+strace output.
+
+An earlier iteration added an opt-in "high_entropy_va:always" setting
+to the CYGWIN environment variable (MSYS in MSYS2) instead. Detecting
+the flag, as suggested in the review of
+https://github.com/msys2/msys2-runtime/pull/403, needs no
+configuration and keeps the reservation off for children that do not
+need it.
+
+Helped-by: Johannes Schindelin <johannes.schindelin@gmx.de>
+Assisted-by: Claude Opus 5.5
+Signed-off-by: Safet Hrbinic <safmswork@hotmail.com>
+---
+ winsup/cygwin/fork.cc               |  4 ++--
+ winsup/cygwin/local_includes/winf.h |  3 ++-
+ winsup/cygwin/spawn.cc              | 35 +++++++++++++++++++++++++----
+ 3 files changed, 35 insertions(+), 7 deletions(-)
+
+diff --git a/winsup/cygwin/fork.cc b/winsup/cygwin/fork.cc
+index b29011c..a931a10 100644
+--- a/winsup/cygwin/fork.cc
++++ b/winsup/cygwin/fork.cc
+@@ -70,8 +70,8 @@ nt_fail (NTSTATUS status)
+    where fork expects the parent's executable or the cygheap: AppContainers
+    force ASLR on all images, and high-entropy ASLR may also place the
+    loader's allocations in the cygheap range.  This only checks the current
+-   process, which is exact for fork, but not for spawning a different
+-   executable. */
++   process, which is exact for fork; spawn checks the child executable
++   instead. */
+ bool
+ has_aslr_risk ()
+ {
+diff --git a/winsup/cygwin/local_includes/winf.h b/winsup/cygwin/local_includes/winf.h
+index bc53cd1..22baba3 100644
+--- a/winsup/cygwin/local_includes/winf.h
++++ b/winsup/cygwin/local_includes/winf.h
+@@ -23,9 +23,10 @@ class av
+  public:
+   int argc;
+   bool win16_exe;
++  bool high_entropy_va;
+   av () : argv (NULL), argc (0) {}
+   av (int ac_in, const char * const *av_in)
+-  : calloced (0), win16_exe (false)
++  : calloced (0), win16_exe (false), high_entropy_va (false)
+   {
+     argv = (char **) cmalloc (HEAP_1_ARGV, (ac_in + 5) * sizeof (char *));
+     if (argv)
+diff --git a/winsup/cygwin/spawn.cc b/winsup/cygwin/spawn.cc
+index 325fcec..68cc75e 100644
+--- a/winsup/cygwin/spawn.cc
++++ b/winsup/cygwin/spawn.cc
+@@ -561,8 +561,12 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
+ 	 and before copying the datastructures to the child.  With forced or
+ 	 high-entropy ASLR, Cygwin children also need their cygheap range
+ 	 reserved before the loader runs.  So we have to start the child in
+-	 suspend state, unfortunately, to avoid a race condition. */
+-      bool aslr_risk = has_aslr_risk ();
++	 suspend state, unfortunately, to avoid a race condition.  The child
++	 may be a different executable than this process, so check its own
++	 high-entropy VA flag rather than ours. */
++      bool aslr_risk = appcontainer_sid () || newargv.high_entropy_va;
++      debug_printf ("aslr_risk %d, child high-entropy VA %d", aslr_risk,
++		    newargv.high_entropy_va);
+       if (!newargv.win16_exe
+ 	  && (!iscygwin () || mode != _P_OVERLAY || aslr_risk
+ 	      || ::cygheap->fdtab.need_fixup_before ()))
+@@ -1170,6 +1174,24 @@ spawnvpe (int mode, const char *file, const char * const *argv,
+ 		  argv, envp);
+ }
+ 
++/* Whether the executable whose first SIZE bytes are mapped at BUF is linked
++   with high-entropy (64-bit) ASLR. */
++static bool
++image_has_high_entropy_va (const char *buf, DWORD size)
++{
++  PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER) buf;
++
++  if (size < sizeof (IMAGE_NT_HEADERS64) || dos->e_lfanew < 0
++      || (DWORD) dos->e_lfanew > size - sizeof (IMAGE_NT_HEADERS64))
++    return false;
++
++  PIMAGE_NT_HEADERS64 nt = (PIMAGE_NT_HEADERS64) (buf + dos->e_lfanew);
++  return nt->Signature == IMAGE_NT_SIGNATURE
++	 && nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC
++	 && (nt->OptionalHeader.DllCharacteristics
++	     & IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA);
++}
++
+ int
+ av::setup (const char *prog_arg, path_conv& real_path, const char *ext,
+ 	   int ac_in, const char *const *av_in, bool p_type_exec)
+@@ -1266,8 +1288,13 @@ av::setup (const char *prog_arg, path_conv& real_path, const char *ext,
+ 		  unsigned off = (unsigned char) buf[0x18] | (((unsigned char) buf[0x19]) << 8);
+ 		  win16_exe = off < sizeof (IMAGE_DOS_HEADER);
+ 		  if (!win16_exe)
+-		    real_path.set_cygexec (hook_or_detect_cygwin (buf, NULL,
+-								  subsys, hm));
++		    {
++		      real_path.set_cygexec (hook_or_detect_cygwin (buf, NULL,
++								    subsys,
++								    hm));
++		      high_entropy_va = image_has_high_entropy_va (buf,
++								   size.LowPart);
++		    }
+ 		  else
+ 		    real_path.set_cygexec (false);
+ 		  UnmapViewOfFile (buf);
