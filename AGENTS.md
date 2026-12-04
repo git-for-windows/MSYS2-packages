@@ -47,6 +47,12 @@ invoking `makepkg`:
 
     bash -c "unset ACLOCAL_PATH MSYSTEM_PREFIX && cd /path/to/package && makepkg -s 2>&1"
 
+Some test suites have failures unrelated to the change at hand
+(e.g. `findutils`' symlink tests on Windows). Run the suite with
+and without the change and compare the per-test results (for
+DejaGnu suites, the `*.sum` files). Once they match, package the
+already-built tree with `makepkg -e --nocheck`.
+
 When a package uses git sources, `updpkgsums` must be run with
 `core.autoCRLF=false` in the Git configuration. Otherwise the
 generated `.tar` archive is checksummed with CRLF line endings
