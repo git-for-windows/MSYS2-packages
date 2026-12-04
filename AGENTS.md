@@ -39,6 +39,20 @@ verification. Use `makepkg -o` (extract and prepare only) to
 validate that patches apply cleanly without waiting for a full
 compile.
 
+Autotools-based packages can fail in `aclocal` when the calling
+environment carries MINGW settings, e.g. a Windows-style
+`ACLOCAL_PATH` (seen as a failed `tcl.m4` lookup while building
+`findutils`). Unset `ACLOCAL_PATH` and `MSYSTEM_PREFIX` before
+invoking `makepkg`:
+
+    bash -c "unset ACLOCAL_PATH MSYSTEM_PREFIX && cd /path/to/package && makepkg -s 2>&1"
+
+Some test suites have failures unrelated to the change at hand
+(e.g. `findutils`' symlink tests on Windows). Run the suite with
+and without the change and compare the per-test results (for
+DejaGnu suites, the `*.sum` files). Once they match, package the
+already-built tree with `makepkg -e --nocheck`.
+
 When a package uses git sources, `updpkgsums` must be run with
 `core.autoCRLF=false` in the Git configuration. Otherwise the
 generated `.tar` archive is checksummed with CRLF line endings
@@ -123,6 +137,25 @@ This is particularly dangerous for tests that open listening sockets
 Firewall will prompt for permission. On interactive machines this
 causes a modal dialog; on CI agents there is nobody to click
 "Allow", so the test hangs until the job times out.
+
+## Large environments break `find` and `xargs`
+
+MSYS2's runtime reports `sysconf(_SC_ARG_MAX)` as indeterminate.
+findutils 4.11.0 then assumes a 32000-byte limit and charges the
+whole environment against it. An environment of roughly 28KB or
+more, which is common in CI with long access tokens, therefore
+makes `find -exec` fail with "The environment is too large for
+exec()." It makes `xargs` fail with "environment is too large for
+exec" or abort with an `arg_max >= LINE_MAX` assertion. The child
+processes themselves would start fine with much larger
+environments.
+
+Within `makepkg`, Git for Windows' `git-extra` works around this
+by wrapping `find` and `xargs` so that they export only a minimal
+environment (https://github.com/git-for-windows/build-extra/pull/785).
+The proper fix is proposed in
+https://github.com/msys2/MSYS2-packages/pull/7084 and
+https://savannah.gnu.org/bugs/?68983.
 
 ## The playground repository
 
