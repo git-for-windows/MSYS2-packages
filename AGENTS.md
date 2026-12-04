@@ -39,6 +39,14 @@ verification. Use `makepkg -o` (extract and prepare only) to
 validate that patches apply cleanly without waiting for a full
 compile.
 
+Autotools-based packages can fail in `aclocal` when the calling
+environment carries MINGW settings, e.g. a Windows-style
+`ACLOCAL_PATH` (seen as a failed `tcl.m4` lookup while building
+`findutils`). Unset `ACLOCAL_PATH` and `MSYSTEM_PREFIX` before
+invoking `makepkg`:
+
+    bash -c "unset ACLOCAL_PATH MSYSTEM_PREFIX && cd /path/to/package && makepkg -s 2>&1"
+
 When a package uses git sources, `updpkgsums` must be run with
 `core.autoCRLF=false` in the Git configuration. Otherwise the
 generated `.tar` archive is checksummed with CRLF line endings
