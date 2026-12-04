@@ -1,0 +1,50 @@
+From cf073f19aab3b0d70cc4e034ffb8fdef7d2b993b Mon Sep 17 00:00:00 2001
+From: Elennaro <elennaro@gmail.com>
+Date: Tue, 1 Dec 2026 18:23:04 +0000
+Subject: [PATCH 77/N] Cygwin: /proc/registry: close root key handle in
+ open_key
+
+open_key() fetches the root key via fetch_hkey().  Since commit
+b2ec6677eda5, fetch_hkey() returns a real handle for HKEY_CLASSES_ROOT,
+HKEY_CURRENT_USER and HKEY_CURRENT_CONFIG, opened with
+RegOpenUserClassesRoot(), RegOpenCurrentUser() and RegOpenKeyExW().
+open_key() closes the parent key only if parentOpened is set, and that
+flag is only set for subkeys, so the root handle leaks as soon as the
+path has a second component.
+
+Every stat(), open() and opendir() below these roots leaks a handle.
+A tree walk below /proc/registry/HKEY_CURRENT_USER piles up about
+10,000 key handles per second, and the kernel paged pool grows with
+them (pool tags "Key " and "VReg") until the process exits.
+HKEY_LOCAL_MACHINE and HKEY_USERS are not affected, because
+fetch_hkey() returns the predefined handle for them.
+
+Set parentOpened for the root key when it is a real handle, using the
+same "handle < HKEY_CLASSES_ROOT" test as fhandler_registry::close().
+Predefined handles are still never closed.
+
+This was already accepted upstream as d4cd52f597fa.
+
+Addresses: https://cygwin.com/pipermail/cygwin/2026-October/260140.html
+Fixes: b2ec6677eda5 ("Fix memory and handle leaks due to fdopendir:")
+Assisted-by: Claude Opus 5.5
+Signed-off-by: Elennaro <elennaro@gmail.com>
+Signed-off-by: Johannes Schindelin <johannes.schindelin@gmx.de>
+---
+ winsup/cygwin/fhandler/registry.cc | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/winsup/cygwin/fhandler/registry.cc b/winsup/cygwin/fhandler/registry.cc
+index 26ee05f..06f9e37 100644
+--- a/winsup/cygwin/fhandler/registry.cc
++++ b/winsup/cygwin/fhandler/registry.cc
+@@ -1091,6 +1091,9 @@ open_key (const char *name, REGSAM access, DWORD wow64, bool isValue)
+ 	  if (hKey == (HKEY) INVALID_HANDLE_VALUE)
+ 	    return hKey;
+ 	  hParentKey = hKey;
++	  /* HKCR, HKCU and HKCC are real handles opened by fetch_hkey (),
++	     predefined handles must not be closed. */
++	  parentOpened = (hKey < HKEY_CLASSES_ROOT);
+ 	}
+     }
+   return hKey;
