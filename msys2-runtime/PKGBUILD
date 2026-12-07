@@ -4,7 +4,7 @@
 pkgbase=msys2-runtime
 pkgname=('msys2-runtime' 'msys2-runtime-devel')
 pkgver=3.6.12
-pkgrel=3
+pkgrel=4
 pkgdesc="Cygwin POSIX emulation engine"
 arch=('x86_64')
 url="https://www.cygwin.com/"
@@ -105,9 +105,10 @@ source=('msys2-runtime'::git+https://github.com/cygwin/cygwin#tag=cygwin-${pkgve
         0074-Cygwin-pty-Make-the-master-control-pipe-usable-in-Ap.patch
         0075-Cygwin-acl-Grant-AppContainer-access-to-pty-objects.patch
         0076-Cygwin-fork-Log-when-the-child-s-executable-is-remap.patch
-        0077-Cygwin-proc-registry-close-root-key-handle-in-open_k.patch)
+        0077-Cygwin-proc-registry-close-root-key-handle-in-open_k.patch
+        0078-Cygwin-select-Do-not-reset-errno-to-0-when-peek-retu.patch)
 sha256sums=('adb4d73a9457928bc9366799f04d0766207d0fb268b00de6f27ab86065d8b5a4'
-            '6adacadcf1b92bed8652d4cd62b2bcc90105707d0c7235081226d5c36bcaee70'
+            'c36373f592bee9ce8fbbd96260f5b6617647ea9b706ce481d45d1a6f75b3fb2f'
             'dbd17907ea3d62c306590874a5527603360b87dcf3829098bcea64a47a64d4a1'
             '5f0ca179a559d0206641b24f9f8ed78dd79c3aa35c279287ebfd611e1ddd4024'
             '0be93b93843442521ee402925ffd521ec0e29ec4ceaeaf7e9e412b69ac789ba3'
@@ -184,7 +185,8 @@ sha256sums=('adb4d73a9457928bc9366799f04d0766207d0fb268b00de6f27ab86065d8b5a4'
             '400fa1b5303cd2d9e25b344493afd402dd2fcbbd4da03172be768edd8e12560c'
             '080ac1fdd9627eff190dd565c6c42fe378ab0d79985d397517c71eb6d4931aea'
             '541589e0c8a344fb6a632e341425a247f46149efa30cacf150dc9dba31bcc877'
-            '81fe392e30e138938037b9928ad079b7487779a590b51b5005ca40b872384be9')
+            '81fe392e30e138938037b9928ad079b7487779a590b51b5005ca40b872384be9'
+            'ad312b629998bb36239e6995239d1ae38e3d43ab090a02a9eb7373a86c0636f6')
 
 # Helper macros to help make tasks easier #
 apply_patch_with_msg() {
@@ -316,7 +318,8 @@ prepare() {
   0074-Cygwin-pty-Make-the-master-control-pipe-usable-in-Ap.patch \
   0075-Cygwin-acl-Grant-AppContainer-access-to-pty-objects.patch \
   0076-Cygwin-fork-Log-when-the-child-s-executable-is-remap.patch \
-  0077-Cygwin-proc-registry-close-root-key-handle-in-open_k.patch
+  0077-Cygwin-proc-registry-close-root-key-handle-in-open_k.patch \
+  0078-Cygwin-select-Do-not-reset-errno-to-0-when-peek-retu.patch
 }
 
 build() {
