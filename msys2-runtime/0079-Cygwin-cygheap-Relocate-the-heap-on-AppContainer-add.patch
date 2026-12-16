@@ -1,0 +1,301 @@
+From facc99ac78f7a8c106872f77841302a2a2d45a11 Mon Sep 17 00:00:00 2001
+From: Safet Hrbinic <safmswork@hotmail.com>
+Date: Mon, 14 Dec 2026 16:43:16 -0800
+Subject: [PATCH 79/N] Cygwin: cygheap: Relocate the heap on AppContainer
+ address conflicts
+
+The cygheap normally occupies the fixed address range
+0x800000000-0xa00000000. In an AppContainer, high-entropy ASLR can
+place the initial stack, TEB or PEB in that range before MSYS
+initializes and has a chance to do anything about it. Reserving the
+cygheap then fails, and startup can fail with
+STATUS_DLL_INIT_FAILED (0xC0000142) or
+STATUS_ACCESS_VIOLATION (0xC0000005).
+
+The existing fork and spawn code protects children by reserving the
+range before their loader runs and retrying if it is already occupied.
+That cannot protect the first Cygwin process started by a non-MSYS
+program, such as git.exe: there is no Cygwin parent to reserve the
+range for it.
+
+When initializing the cygheap in an AppContainer, try its usual
+address first. If that range is occupied, try up to 64 alternative
+8 GiB slots starting at 0x020000000000, above the bottom-up ASLR area
+and below the mmap arena. Reserve the whole range but commit only
+the initial 3 MiB, as before. If no slot can be reserved or the
+initial commitment fails, report the Windows error and terminate
+rather than continue with an unusable heap. Use WriteFile directly
+because the runtime is not initialized enough to call api_fatal.
+
+The heap contains pointers into itself, so children must use their
+parent's chosen address rather than independently select another
+slot. Use that address in the existing fork and spawn reservations
+and in child heap initialization. If a child cannot commit the heap
+there, exit with EXITCODE_RETRY so the parent can retry with a new
+process layout.
+
+Calculate the initially committed boundary relative to the actual
+heap base when growing it. Also read the target process's cygheap
+pointer when formatting /proc/<pid>/maps, since independently started
+process trees can now use different heap addresses.
+
+Keep the existing allocation and child initialization paths outside
+AppContainers unchanged.
+
+Assisted-by: Claude Opus 5.5
+Signed-off-by: Safet Hrbinic <safmswork@hotmail.com>
+---
+ winsup/cygwin/fhandler/process.cc            |  13 ++-
+ winsup/cygwin/fork.cc                        |   6 +-
+ winsup/cygwin/local_includes/memory_layout.h |  10 ++
+ winsup/cygwin/mm/cygheap.cc                  | 115 +++++++++++++++----
+ winsup/cygwin/spawn.cc                       |   8 +-
+ 5 files changed, 123 insertions(+), 29 deletions(-)
+
+diff --git a/winsup/cygwin/fhandler/process.cc b/winsup/cygwin/fhandler/process.cc
+index 3a4fb05..aa9a312 100644
+--- a/winsup/cygwin/fhandler/process.cc
++++ b/winsup/cygwin/fhandler/process.cc
+@@ -889,12 +889,17 @@ format_process_maps (void *data, char *&destbuf)
+   if (ReadProcessMemory (proc, &myself, &proc_pinfo, sizeof proc_pinfo, NULL))
+     proc_pinfo.preserve ();
+   /* The heap info on the cygheap is also in the same spot in each process
+-     because the cygheap is located at the same address. */
++     because the cygheap is located at the same address.  In an AppContainer,
++     the cygheap may have been moved, see cygheap_init, so ask the process. */
++  init_cygheap *proc_cygheap = cygheap;
+   user_heap_info user_heap;
+   shared_region_info region_info;
+-  ReadProcessMemory (proc, &cygheap->user_heap, &user_heap,
++  if (appcontainer_sid ())
++    ReadProcessMemory (proc, &cygheap, &proc_cygheap, sizeof proc_cygheap,
++		       NULL);
++  ReadProcessMemory (proc, &proc_cygheap->user_heap, &user_heap,
+ 		     sizeof user_heap, NULL);
+-  ReadProcessMemory (proc, &cygheap->shared_regions, &region_info,
++  ReadProcessMemory (proc, &proc_cygheap->shared_regions, &region_info,
+ 		     sizeof region_info, NULL);
+ 
+   off_t len = 0;
+@@ -1102,7 +1107,7 @@ peb_teb_rinse_repeat:
+ 		    strcpy (posix_modname, "[procinfo]");
+ 		  else if (cur.abase == region_info.console_shared_addr)
+ 		    strcpy (posix_modname, "[cygwin-shared-console]");
+-		  else if (cur.abase == (char *) cygheap)
++		  else if (cur.abase == (char *) proc_cygheap)
+ 		    strcpy (posix_modname, "[cygheap]");
+ 		  else if (cur.abase == user_heap.base)
+ 		    strcpy (posix_modname, "[heap]");
+diff --git a/winsup/cygwin/fork.cc b/winsup/cygwin/fork.cc
+index 293b759..1e16c02 100644
+--- a/winsup/cygwin/fork.cc
++++ b/winsup/cygwin/fork.cc
+@@ -93,7 +93,11 @@ has_aslr_risk ()
+ static bool
+ map_fork_executable (const PROCESS_INFORMATION &pi)
+ {
+-  if (!VirtualAllocEx (pi.hProcess, (PVOID) CYGHEAP_STORAGE_LOW,
++  /* In an AppContainer, the cygheap may have been moved, see
++     cygheap_init. */
++  PVOID cygheap_base = appcontainer_sid () ? (PVOID) cygheap
++					   : (PVOID) CYGHEAP_STORAGE_LOW;
++  if (!VirtualAllocEx (pi.hProcess, cygheap_base,
+ 		       CYGHEAP_STORAGE_HIGH - CYGHEAP_STORAGE_LOW,
+ 		       MEM_RESERVE, PAGE_NOACCESS))
+     return false;
+diff --git a/winsup/cygwin/local_includes/memory_layout.h b/winsup/cygwin/local_includes/memory_layout.h
+index f8ec80b..c8503c8 100644
+--- a/winsup/cygwin/local_includes/memory_layout.h
++++ b/winsup/cygwin/local_includes/memory_layout.h
+@@ -40,6 +40,16 @@ details. */
+ #define CYGHEAP_STORAGE_INITIAL		0x800300000UL
+ #define CYGHEAP_STORAGE_HIGH		0xa00000000UL
+ 
++/* In an AppContainer, high-entropy ASLR may place the initial stack, TEB
++   and PEB of the root process of a Cygwin process tree in the cygheap
++   range.  In that case, the cygheap is moved to the first free one of
++   CYGHEAP_FALLBACK_SLOTS slots of the same size starting at
++   CYGHEAP_FALLBACK_ADDRESS, far above the area used by bottom-up ASLR, and
++   far below the mmap allocations growing down from MMAP_STORAGE_HIGH.
++   Child processes inherit the new address. */
++#define CYGHEAP_FALLBACK_ADDRESS	0x020000000000UL
++#define CYGHEAP_FALLBACK_SLOTS		64
++
+ /* This is where the user heap starts.  There's no defined end address.
+    The user heap pontentially grows into the mmap arena.  However,
+    the user heap grows upwards and the mmap arena grows downwards,
+diff --git a/winsup/cygwin/mm/cygheap.cc b/winsup/cygwin/mm/cygheap.cc
+index 4a60995..5ef1b29 100644
+--- a/winsup/cygwin/mm/cygheap.cc
++++ b/winsup/cygwin/mm/cygheap.cc
+@@ -80,22 +80,50 @@ static void *_csbrk (int);
+ #define somekinda_printf malloc_printf
+ #endif
+ 
++/* In an AppContainer, the cygheap may have been moved (see cygheap_init),
++   and it contains pointers into itself, so it must be located at the
++   parent's address.  The parent has normally reserved the range in this
++   process already, so the reservation may fail.  The commit only succeeds
++   if the whole range is reserved.  If it fails, something else occupies the
++   range, so let the parent try again with a new process rather than
++   crash. */
++static void
++fixup_appcontainer_cygheap_in_child ()
++{
++  char *base = (char *) child_proc_info->cygheap;
++  SIZE_T commit_size = CYGHEAP_STORAGE_INITIAL - CYGHEAP_STORAGE_LOW;
++
++  if ((char *) child_proc_info->cygheap_max > base + commit_size)
++    commit_size = allocsize ((char *) child_proc_info->cygheap_max - base);
++  VirtualAlloc (base, CYGHEAP_STORAGE_HIGH - CYGHEAP_STORAGE_LOW,
++		MEM_RESERVE, PAGE_NOACCESS);
++  cygheap = (init_cygheap *) VirtualAlloc (base, commit_size, MEM_COMMIT,
++					   PAGE_READWRITE);
++  if (!cygheap)
++    TerminateProcess (GetCurrentProcess (), EXITCODE_RETRY);
++}
++
+ /* Called by fork or spawn to reallocate cygwin heap */
+ void
+ cygheap_fixup_in_child (bool execed)
+ {
+-  SIZE_T commit_size = CYGHEAP_STORAGE_INITIAL - CYGHEAP_STORAGE_LOW;
++  if (appcontainer_sid ())
++    fixup_appcontainer_cygheap_in_child ();
++  else
++    {
++      SIZE_T commit_size = CYGHEAP_STORAGE_INITIAL - CYGHEAP_STORAGE_LOW;
+ 
+-  if (child_proc_info->cygheap_max > (void *) CYGHEAP_STORAGE_INITIAL)
+-    commit_size = allocsize ((char *) child_proc_info->cygheap_max
+-                   - CYGHEAP_STORAGE_LOW);
+-  cygheap = (init_cygheap *) VirtualAlloc ((LPVOID) CYGHEAP_STORAGE_LOW,
+-					   CYGHEAP_STORAGE_HIGH
+-					   - CYGHEAP_STORAGE_LOW,
+-					   MEM_RESERVE, PAGE_NOACCESS);
+-  cygheap = (init_cygheap *) VirtualAlloc ((LPVOID) CYGHEAP_STORAGE_LOW,
+-					   commit_size, MEM_COMMIT,
+-					   PAGE_READWRITE);
++      if (child_proc_info->cygheap_max > (void *) CYGHEAP_STORAGE_INITIAL)
++	commit_size = allocsize ((char *) child_proc_info->cygheap_max
++		       - CYGHEAP_STORAGE_LOW);
++      cygheap = (init_cygheap *) VirtualAlloc ((LPVOID) CYGHEAP_STORAGE_LOW,
++					       CYGHEAP_STORAGE_HIGH
++					       - CYGHEAP_STORAGE_LOW,
++					       MEM_RESERVE, PAGE_NOACCESS);
++      cygheap = (init_cygheap *) VirtualAlloc ((LPVOID) CYGHEAP_STORAGE_LOW,
++					       commit_size, MEM_COMMIT,
++					       PAGE_READWRITE);
++    }
+   if (dynamically_loaded && execed)
+     spawn_info->moreinfo->myself_pinfo = NULL;
+   cygheap_max = child_proc_info->cygheap_max;
+@@ -285,19 +313,56 @@ static const uint32_t bucket_val[NBUCKETS] = {
+   131072, 196608, 262144, 393216, 524288, 786432, 1048576, 1572864
+ };
+ 
++/* In an AppContainer, high-entropy ASLR may place the initial stack, TEB or
++   PEB in the cygheap range, so try the fallback slots, see memory_layout.h.
++   If none is free, fail cleanly rather than crash later.  Nothing is
++   initialized yet, so api_fatal can't be used. */
++static init_cygheap *
++reserve_appcontainer_cygheap ()
++{
++  const SIZE_T size = CYGHEAP_STORAGE_HIGH - CYGHEAP_STORAGE_LOW;
++
++  for (int slot = -1; slot < CYGHEAP_FALLBACK_SLOTS; slot++)
++    {
++      PVOID base = (PVOID) (slot < 0 ? CYGHEAP_STORAGE_LOW
++				     : CYGHEAP_FALLBACK_ADDRESS + slot * size);
++      if (VirtualAlloc (base, size, MEM_RESERVE, PAGE_NOACCESS))
++	{
++	  PVOID heap = VirtualAlloc (base, CYGHEAP_STORAGE_INITIAL
++					   - CYGHEAP_STORAGE_LOW,
++				     MEM_COMMIT, PAGE_READWRITE);
++	  if (heap)
++	    return (init_cygheap *) heap;
++	  break;
++	}
++    }
++
++  char buf[80];
++  DWORD len = __small_sprintf (buf, "Cygwin: cannot reserve the cygheap, "
++				    "Win32 error %u\n", GetLastError ());
++  WriteFile (GetStdHandle (STD_ERROR_HANDLE), buf, len, &len, NULL);
++  TerminateProcess (GetCurrentProcess (), STATUS_NO_MEMORY);
++  return NULL;
++}
++
+ void
+ cygheap_init ()
+ {
+   if (cygheap == &cygheap_dummy)
+     {
+-      cygheap = (init_cygheap *) VirtualAlloc ((LPVOID) CYGHEAP_STORAGE_LOW,
+-					       CYGHEAP_STORAGE_HIGH
+-					       - CYGHEAP_STORAGE_LOW,
+-					       MEM_RESERVE, PAGE_NOACCESS);
+-      cygheap = (init_cygheap *) VirtualAlloc ((LPVOID) CYGHEAP_STORAGE_LOW,
+-					       CYGHEAP_STORAGE_INITIAL
+-					       - CYGHEAP_STORAGE_LOW,
+-					       MEM_COMMIT, PAGE_READWRITE);
++      if (appcontainer_sid ())
++	cygheap = reserve_appcontainer_cygheap ();
++      else
++	{
++	  cygheap = (init_cygheap *) VirtualAlloc ((LPVOID) CYGHEAP_STORAGE_LOW,
++						   CYGHEAP_STORAGE_HIGH
++						   - CYGHEAP_STORAGE_LOW,
++						   MEM_RESERVE, PAGE_NOACCESS);
++	  cygheap = (init_cygheap *) VirtualAlloc ((LPVOID) CYGHEAP_STORAGE_LOW,
++						   CYGHEAP_STORAGE_INITIAL
++						   - CYGHEAP_STORAGE_LOW,
++						   MEM_COMMIT, PAGE_READWRITE);
++	}
+       cygheap_max = (char *) cygheap + sizeof (*cygheap);
+       /* Default locale settings. */
+       cygheap->locale.mbtowc = __utf8_mbtowc;
+@@ -328,14 +393,20 @@ _csbrk (int sbs)
+ {
+   void *prebrk = cygheap_max;
+   char *newbase = nextpage (prebrk);
++  /* In an AppContainer, the cygheap may have been moved, see
++     cygheap_init. */
++  char *initial = appcontainer_sid ()
++		  ? (char *) cygheap + (CYGHEAP_STORAGE_INITIAL
++					- CYGHEAP_STORAGE_LOW)
++		  : (char *) CYGHEAP_STORAGE_INITIAL;
+   cygheap_max = (char *) cygheap_max + sbs;
+   if (!sbs || newbase >= cygheap_max
+-      || cygheap_max <= (void *) CYGHEAP_STORAGE_INITIAL)
++      || cygheap_max <= (void *) initial)
+     /* nothing to do */;
+   else
+     {
+-      if (prebrk <= (void *) CYGHEAP_STORAGE_INITIAL)
+-	newbase = (char *) CYGHEAP_STORAGE_INITIAL;
++      if (prebrk <= (void *) initial)
++	newbase = initial;
+ 
+       SIZE_T adjsbs = allocsize ((char *) cygheap_max - newbase);
+       if (adjsbs && !VirtualAlloc (newbase, adjsbs, MEM_COMMIT, PAGE_READWRITE))
+diff --git a/winsup/cygwin/spawn.cc b/winsup/cygwin/spawn.cc
+index 68cc75e..24d9f78 100644
+--- a/winsup/cygwin/spawn.cc
++++ b/winsup/cygwin/spawn.cc
+@@ -739,9 +739,13 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
+       /* With forced or high-entropy ASLR, the child's initial allocations
+ 	 or loader allocations may land in the cygheap range.  Reserve it before
+ 	 the loader runs.  If it's already taken, retry with a new process.
+-	 Otherwise fail the spawn rather than start a child without it. */
++	 Otherwise fail the spawn rather than start a child without it.
++	 In an AppContainer, the cygheap may have been moved, see
++	 cygheap_init. */
++      PVOID cygheap_base = appcontainer_sid () ? (PVOID) ::cygheap
++					       : (PVOID) CYGHEAP_STORAGE_LOW;
+       if (rc && aslr_risk && iscygwin () && (c_flags & CREATE_SUSPENDED)
+-	  && !VirtualAllocEx (pi.hProcess, (PVOID) CYGHEAP_STORAGE_LOW,
++	  && !VirtualAllocEx (pi.hProcess, cygheap_base,
+ 			      CYGHEAP_STORAGE_HIGH - CYGHEAP_STORAGE_LOW,
+ 			      MEM_RESERVE, PAGE_NOACCESS))
+ 	{
