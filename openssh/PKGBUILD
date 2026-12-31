@@ -1,7 +1,7 @@
 # Maintainer: Alexey Pavlov <alexpux@gmail.com>
 
 pkgname=openssh
-pkgver=10.6p1
+pkgver=10.7p2
 pkgrel=1
 pkgdesc='Free version of the SSH connectivity tools'
 url='http://www.openssh.org/portable.html'
@@ -16,7 +16,7 @@ source=("https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/${pkgname}-${pkgve
         0003-openssh-skip-privilege-separation-tests.patch
         0004-Allow-scp-to-copy-files-that-start-with-a-Windows-dr.patch
         0005-Disallow-interop-tests-and-extra-tests-to-run-concur.patch)
-sha256sums=('a9dc9565dffe8640f64d863cd29a32bc4a3dbdec0566a7fc44c5d6ee767d5f39'
+sha256sums=('16f91007ae0b9730bafaa2d5f2ecf085e03e815d2c4283c325b4bfbb20d12460'
             'SKIP'
             'f623b710e1ae2d284198117e4a01a2f7e55303edc2aa1742f93313d17f90edea'
             'f9762bd8d2be2e39e5ee1fb7b9de7c536ecf98aca170d853c1c344061055b640'
