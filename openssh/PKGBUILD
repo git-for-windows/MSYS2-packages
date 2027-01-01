@@ -28,8 +28,18 @@ validpgpkeys=('59C2118ED206D927E667EBE3D3E5F56B6D920D30'
 
 backup=('etc/ssh/ssh_config' 'etc/ssh/sshd_config')
 
+# OpenSSH 10.7P2 seems to have been packaged incorrectly. To handle it
+# gracefully, special-case it in a central function to change directory to the
+# top-level source tree.
+cd_to_src() {
+  case "${pkgver}" in
+  10.7p2) cd "${srcdir}/${pkgname}-10.7p1";;
+  *) cd "${srcdir}/${pkgname}-${pkgver}";;
+  esac
+}
+
 prepare() {
-  cd "${srcdir}/${pkgname}-${pkgver}"
+  cd_to_src
   patch -p1 -i ${srcdir}/0001-Forward-port-MSys2-patches.patch
   patch -p1 -i ${srcdir}/0002-openssh-work-around-Cygwin-declaring-setkey.patch
   patch -p1 -i ${srcdir}/0003-openssh-skip-privilege-separation-tests.patch
@@ -39,7 +49,7 @@ prepare() {
 }
 
 build() {
-  cd "${srcdir}/${pkgname}-${pkgver}"
+  cd_to_src
 
   # The 32-bit MSYS2 runtime (3.3.x) exports arc4random_stir() in its
   # import library but does not declare it in <stdlib.h>, causing a build
@@ -66,7 +76,7 @@ build() {
 }
 
 check() {
-  cd "${srcdir}/${pkgname}-${pkgver}"
+  cd_to_src
 
   make tests ||
   grep $USER /etc/passwd | grep -q /bin/false
@@ -74,7 +84,7 @@ check() {
 }
 
 package() {
-  cd "${srcdir}/${pkgname}-${pkgver}"
+  cd_to_src
 
   make DESTDIR="${pkgdir}" install
 
